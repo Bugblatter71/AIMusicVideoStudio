@@ -64,6 +64,126 @@ def path_rel_str(proj_dir: Path, target_dir: Path, default_rel: str) -> str:
         return default_rel
 
 
+_PROJECT_PATH_KEYS: tuple[str, ...] = (
+    "image_start",
+    "image_end",
+    "audio_guide",
+    "video_guide",
+    "video_mask",
+    "video_source",
+    "audio_path",
+)
+_KNOWN_PROJ_SUBDIRS = ("work", "audio", "references", "checkpoints")
+
+
+def infer_project_dir_from_path(path_like: Path | str | None) -> Path | None:
+    """Infers `<project_dir>` from a project file path (e.g. `.../work/renders/S01.mp4`)."""
+    if not path_like or not str(path_like).strip():
+        return None
+    try:
+        p = Path(str(path_like)).resolve()
+    except OSError:
+        p = Path(str(path_like))
+    parts = p.parts
+    low_parts = [pt.lower() for pt in parts]
+    if "work" in low_parts:
+        idx = len(low_parts) - 1 - low_parts[::-1].index("work")
+        if idx > 0:
+            return Path(*parts[:idx])
+    for sub in ("audio", "references", "checkpoints"):
+        if sub in low_parts:
+            idx = len(low_parts) - 1 - low_parts[::-1].index(sub)
+            if idx > 0:
+                return Path(*parts[:idx])
+    return None
+
+
+def relativize_project_path(
+    raw: Path | str | None,
+    base_dir: Path | str | None = None,
+    workspace_root: Path | str | None = None,
+) -> str:
+    """Converts a local or legacy relocated project path into a clean forward-slash relative path."""
+    if raw is None:
+        return ""
+    s = str(raw).strip()
+    if not s:
+        return ""
+    norm_s = s.replace("\\", "/")
+    if norm_s.startswith("./"):
+        norm_s = norm_s[2:]
+    is_abs = Path(s).is_absolute() or bool(re.match(r"^[A-Za-z]:/", norm_s))
+    if not is_abs:
+        return norm_s.lstrip("/")
+
+    def _rel_against(root_like: Path | str | None) -> str | None:
+        if not root_like:
+            return None
+        try:
+            r_res = Path(root_like).resolve()
+            c_res = Path(s).resolve()
+            return c_res.relative_to(r_res).as_posix()
+        except (OSError, ValueError):
+            r_posix = str(Path(root_like)).replace("\\", "/").rstrip("/")
+            if norm_s.lower().startswith(r_posix.lower() + "/"):
+                return norm_s[len(r_posix) + 1 :]
+        return None
+
+    if base_dir:
+        rel = _rel_against(base_dir)
+        if rel is not None:
+            return rel
+        bname = Path(base_dir).name
+        if bname:
+            m_proj = re.search(rf"(?i)(?:^|/)projects/{re.escape(bname)}/(.+)$", norm_s)
+            if m_proj:
+                return m_proj.group(1)
+            sub_pat = "|".join(_KNOWN_PROJ_SUBDIRS)
+            m_sub = re.search(rf"(?i)(?:^|/){re.escape(bname)}/((?:{sub_pat})/.+)$", norm_s)
+            if m_sub:
+                return m_sub.group(1)
+
+    m_any_proj = re.search(r"(?i)(?:^|/)projects/[^/]+/(.+)$", norm_s)
+    if m_any_proj:
+        return m_any_proj.group(1)
+
+    if workspace_root:
+        rel_ws = _rel_against(workspace_root)
+        if rel_ws is not None:
+            return rel_ws
+
+    return norm_s
+
+
+def relativize_task_paths(
+    task_dict: Any,
+    base_dir: Path | str | None = None,
+    workspace_root: Path | str | None = None,
+) -> Any:
+    """Returns a shallow copy of a task/settings dict with path fields normalized to relative paths."""
+    if not isinstance(task_dict, dict):
+        return task_dict
+    out = dict(task_dict)
+    eff_base = base_dir
+    if eff_base is None:
+        for k in _PROJECT_PATH_KEYS:
+            eff_base = infer_project_dir_from_path(out.get(k))
+            if eff_base is not None:
+                break
+        if eff_base is None and isinstance(out.get("image_refs"), list) and out["image_refs"]:
+            eff_base = infer_project_dir_from_path(out["image_refs"][0])
+    for k in _PROJECT_PATH_KEYS:
+        if k in out and out[k]:
+            out[k] = relativize_project_path(out[k], base_dir=eff_base, workspace_root=workspace_root)
+    if "image_refs" in out and isinstance(out["image_refs"], list):
+        out["image_refs"] = [
+            relativize_project_path(r, base_dir=eff_base, workspace_root=workspace_root)
+            for r in out["image_refs"]
+            if r
+        ]
+    return out
+
+
 def resolve_project_dirs(
     proj_dir: Path,
     config_data: dict[str, Any] | None = None,

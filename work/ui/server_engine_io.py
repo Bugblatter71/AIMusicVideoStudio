@@ -53,7 +53,11 @@ def clean_task_stem(raw: str | None) -> str:
 def effective_item_backend(item: dict | None) -> str:
     if not isinstance(item, dict):
         return "local"
-    return norm_engine(item.get("backend_override") or item.get("backend") or "local")
+    b = norm_engine(item.get("backend_override") or item.get("backend") or "local")
+    if item.get("stage") == "anchor" and b == "minimax":
+        fb = norm_engine(item.get("backend") or "local")
+        return "local" if fb == "minimax" else fb
+    return b
 
 
 def extract_backend_overrides(items: list[dict] | None) -> dict:
@@ -165,11 +169,13 @@ def _iter_eligible_items(items: list[dict], backend: str, srv):
     target_b = norm_engine(backend)
     done_set = getattr(srv, "_session_completed_hashes", None) or set()
     by_sid_p1: dict[str, dict] = {}
+    pending_by_sid: set[str] = set()
     for x in items:
-        if x.get("pass") == 1:
-            sid_k = str(x.get("scene_id") or srv.derive_scene_id(x.get("output_filename", "")) or "").strip().upper()
-            if sid_k:
-                by_sid_p1[sid_k] = x
+        sid_k = str(x.get("scene_id") or srv.derive_scene_id(x.get("output_filename", "")) or "").strip().upper()
+        if sid_k and (x.get("status") in ("queued", "rendering") or x.get("needs_render")):
+            pending_by_sid.add(sid_k)
+        if x.get("pass") == 1 and sid_k:
+            by_sid_p1[sid_k] = x
 
     for idx, itm in enumerate(items):
         if itm.get("status") != "queued" or not itm.get("needs_render"):
@@ -179,6 +185,9 @@ def _iter_eligible_items(items: list[dict], backend: str, srv):
         done_k = (itm.get("output_filename", ""), str(itm.get("task_hash") or ""))
         r_str = str(itm.get("reason") or "")
         if done_k[0] and done_k in done_set and "FORCED" not in r_str and not r_str.startswith("TARGETED"):
+            continue
+        up_sid = str(itm.get("continue_from") or "").strip().upper()
+        if up_sid and up_sid in pending_by_sid:
             continue
         if itm.get("pass") == 2:
             sid_k = str(itm.get("scene_id") or srv.derive_scene_id(itm.get("output_filename", "")) or "").strip().upper()
@@ -454,6 +463,8 @@ def set_queue_item_backend_override(srv, slug: str, item_id: str, backend_overri
             raise KeyError(f"Queue item '{item_id}' not found")
         if found.get("status") == "rendering":
             raise RuntimeError("Cannot change engine while pass is actively rendering")
+        if found.get("stage") == "anchor" and raw_b == "minimax":
+            raise ValueError("MiniMax Direct API supports video scenes only; choose Local GPU or fal.ai for Stage 1 anchors.")
         if raw_b:
             found["backend_override"] = raw_b
         else:

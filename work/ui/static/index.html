@@ -8,6 +8,9 @@
   <link rel="stylesheet" href="css/scenes_tab.css?v=54">
   <link rel="stylesheet" href="css/layout_responsive.css?v=2">
   <link rel="stylesheet" href="css/char_mask_editor.css?v=1">
+  <link rel="stylesheet" href="css/help_studio.css?v=2">
+  <link rel="stylesheet" href="css/seamless_chain.css?v=3">
+  <link rel="stylesheet" href="css/inspector_tabs.css?v=1">
 </head>
 <body>
 
@@ -34,6 +37,7 @@
       <button class="btn" id="btnNewProject">+ New Project</button>
       <button class="btn btn-primary" id="btnSaveProject">💾 Save Changes</button>
       <button class="btn" id="btnDiscardChanges" style="display: none; color: #ef4444; border-color: rgba(239, 68, 68, 0.4); background: rgba(239, 68, 68, 0.08);" title="Discard all unsaved changes since last save">✕ Discard</button>
+      <button type="button" class="btn btn-help-main" id="btnMainHelp" title="Basics, Workflow Guide &amp; Help (F1)">❓ <span class="help-main-label">Help</span></button>
     </div>
   </header>
 
@@ -89,6 +93,13 @@
           </div>
 
           <div id="inspectorForm" style="display: none;">
+            <div class="insp-tabs-bar" id="inspectorTabsBar" role="tablist" aria-label="Scene Inspector Sections">
+              <button type="button" class="insp-tab-btn active" data-insp-tab="render" role="tab" aria-selected="true" aria-controls="inspTabRender"><span class="insp-tab-label">⚙️ Render Settings</span><span id="inspTabBadgeRender" class="insp-tab-badge"></span></button>
+              <button type="button" class="insp-tab-btn" data-insp-tab="prompt" role="tab" aria-selected="false" aria-controls="inspTabPrompt"><span class="insp-tab-label">📝 Prompt</span><span id="inspTabBadgePrompt" class="insp-tab-badge"></span></button>
+              <button type="button" class="insp-tab-btn" data-insp-tab="chunks" role="tab" aria-selected="false" aria-controls="inspTabChunks"><span class="insp-tab-label">🔗 Chunks</span><span id="inspTabBadgeChunks" class="insp-tab-badge"></span></button>
+              <button type="button" class="insp-tab-btn" data-insp-tab="takes" role="tab" aria-selected="false" aria-controls="inspTabTakes"><span class="insp-tab-label">🎬 Takes</span><span id="inspTabBadgeTakes" class="insp-tab-badge"></span></button>
+            </div>
+            <div class="insp-tab-panel active" id="inspTabRender" data-insp-panel="render" role="tabpanel">
             <!-- Row 1: Identity & Visual Anchors & Model -->
             <div class="inspector-controls-row inspector-row-visuals">
               <div class="form-group form-group-mode">
@@ -174,6 +185,10 @@
               </div>
             </div>
             <div id="duetPassEngineHost" class="duet-pass-engine-host"></div>
+            <div id="inspMsrRenderHint" class="insp-msr-render-hint">
+              <span id="inspMsrRenderHintText"></span>
+              <button type="button" class="btn btn-sm" id="btnJumpToPromptRefs" style="padding: 2px 8px; font-size: 11px;">📝 Edit Refs →</button>
+            </div>
 
             <!-- Row 2: Timing & Mode-specific Synthesis Audio/Seed/Split -->
             <div class="inspector-controls-row inspector-row-timing">
@@ -203,7 +218,12 @@
               </div>
             </div>
 
-            <!-- Row 2b: Padding, 1x AI Refiners & Look Filters (grouped into accordion below Row 2) -->
+            <!-- Row 2b: Padding, 1x AI Refiners & Look Filters -->
+            <div class="insp-filters-panel" id="inspFiltersPanel">
+              <div class="insp-subcard-hdr">
+                <div class="insp-subcard-title"><span>🎛️ Render Padding &amp; 1x Filters</span><span id="inspFiltersSummaryBadges" class="insp-subcard-badges"></span></div>
+              </div>
+              <div class="insp-filters-body">
             <div class="form-group form-group-padding" id="sceneRenderPaddingGroup">
               <div class="form-label-row"><label title="Render extra pre-roll/post-roll audio handles so vocal lip-sync latches cleanly across cuts. Trimmed automatically in master assembly.">Render Padding (Handles)</label><span id="btnResetScenePadding" style="font-size: 11px; color: #ef4444; cursor: pointer; display: none;">Clear</span></div>
               <div class="padding-input-group">
@@ -222,7 +242,11 @@
               <div class="form-group" style="width: 64px; margin: 0;"><label for="sceneFilterEqContrast" style="font-size: 10px;">Contrast</label><input type="number" id="sceneFilterEqContrast" min="0.5" max="1.5" step="0.05" placeholder="1" style="font-size: 11px; padding: 3px 6px;"></div>
               <div class="form-group" style="width: 64px; margin: 0;"><label for="sceneFilterEqSaturation" style="font-size: 10px;">Sat</label><input type="number" id="sceneFilterEqSaturation" min="0" max="2" step="0.05" placeholder="1" style="font-size: 11px; padding: 3px 6px;"></div>
             </div>
+              </div>
+            </div>
+            </div><!-- End #inspTabRender -->
 
+            <div class="insp-tab-panel" id="inspTabPrompt" data-insp-panel="prompt" role="tabpanel">
             <!-- Markers occurring within this scene -->
             <div id="sceneMarkersBar" style="display: none; margin-top: 10px; padding: 8px 12px; background: rgba(245, 158, 11, 0.08); border: 1px dashed rgba(245, 158, 11, 0.4); border-radius: 6px;">
               <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
@@ -391,8 +415,15 @@
                 </div>
               </div>
             </div>
+            </div><!-- End #inspTabPrompt -->
 
-            <!-- Scene Takes Tray (Historical Render Versions) -->
+            <div class="insp-tab-panel" id="inspTabChunks" data-insp-panel="chunks" role="tabpanel">
+              <div id="seamlessChainHost"></div>
+            </div><!-- End #inspTabChunks -->
+
+            <div class="insp-tab-panel" id="inspTabTakes" data-insp-panel="takes" role="tabpanel">
+              <div id="takesEmptyStateCard" class="takes-empty-card"><strong>🎬 No Rendered Takes Yet</strong><br>Run <strong>🚀 Render Queue</strong> to generate this scene, or click <strong>📥 Import Clip</strong> below to bring in an external MP4/MOV/WebM take.</div>
+              <!-- Scene Takes Tray (Historical Render Versions) -->
             <div class="takes-tray" id="sceneTakesTray" style="display: none; margin-top: 14px; margin-bottom: 12px; padding: 12px 14px; background: rgba(15, 23, 42, 0.85); border: 1px solid rgba(167, 139, 250, 0.35); border-radius: 6px;">
               <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
                 <div style="display: flex; align-items: center; gap: 8px;">
@@ -431,7 +462,7 @@
               </div>
               <div class="scene-clip-body">
                 <div class="scene-clip-video-wrap" style="position: relative;">
-                  <video id="clipVideoPlayer" controls></video>
+                  <video id="clipVideoPlayer" controls preload="metadata"></video>
                   <div id="clipSplitOverlay" style="display: none; position: absolute; inset: 0; pointer-events: none; overflow: hidden; border-radius: 6px;"></div>
                 </div>
                 <div id="clipExtraMeta" class="scene-clip-meta">
@@ -439,6 +470,7 @@
                 </div>
               </div>
             </div>
+            </div><!-- End #inspTabTakes -->
           </div>
 
           <div id="inspectorEmptyState" style="color: var(--text-muted); padding: 40px 0; text-align: center;">
@@ -511,7 +543,7 @@
             <div class="form-group"><label>FPS</label><input type="number" id="cfgFps" value="24"></div>
             <div class="form-group"><label>Fade Out Duration (s)</label><input type="number" id="cfgFadeOut" value="2.0" min="0" step="0.5"></div>
             <div class="form-group"><label>Fade Out Complete At (s — blank = end of video)</label><input type="number" id="cfgFadeOutEnd" value="" min="0" step="0.5" placeholder="End of video"></div>
-            <div class="form-group"><label>Render Overlap (s per scene handle)</label><input type="number" id="cfgRenderOverlap" value="1.0" min="0" max="10" step="0.25" title="Configures extra overlap padding rendered for scenes so scene boundaries can be shifted without re-rendering"></div>
+            <div class="form-group"><label>Render Overlap (s per scene handle)</label><input type="number" id="cfgRenderOverlap" value="0" min="0" max="10" step="0.25" title="Configures extra overlap padding rendered for scenes so scene boundaries can be shifted without re-rendering"></div>
           </div>
 
           <h3 style="font-size: 14px; margin: 20px 0 8px; color: var(--primary);">Default Scene Render Resolution (GPU Diffusion Size — Overridable per Scene)</h3>
@@ -689,7 +721,7 @@
           </div>
 
           <div id="masterVideoContainer" style="position: relative; background: #000; border: 1px solid var(--border-color); border-radius: 8px; overflow: hidden; display: flex; align-items: center; justify-content: center; flex: 1; min-height: 280px;">
-            <video id="masterVideoPlayer" controls style="width: 100%; height: auto; max-height: calc(100vh - 260px); object-fit: contain; background: #000; display: block;"></video>
+            <video id="masterVideoPlayer" controls preload="none" style="width: 100%; height: auto; max-height: calc(100vh - 260px); object-fit: contain; background: #000; display: block;"></video>
             <div id="masterRoiOverlay" style="display: none; position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 4;"></div>
             <div id="masterStitchOverlay" style="display: none; flex-direction: column; align-items: center; justify-content: center; gap: 12px; width: 100%; max-width: 460px; padding: 28px; box-sizing: border-box;">
               <div id="masterStitchPhase" style="font-size: 15px; font-weight: 700; color: #38bdf8; text-align: center;">🧵 Stitching Master Video...</div>
@@ -778,33 +810,39 @@
   </div>
 
   <!-- Hidden Audio Player for Waveform Playback -->
-  <audio id="audioElement" preload="auto"></audio>
+  <audio id="audioElement" preload="metadata"></audio>
 
   <!-- Application Scripts (Modularized) -->
-  <script src="js/state_and_utils.js?v=50"></script>
+  <script src="js/state_and_utils.js?v=52"></script>
   <script src="js/scene_jump_bar.js?v=2"></script>
-  <script src="js/timeline_and_playback.js?v=46"></script>
-  <script src="js/scene_inspector.js?v=52"></script>
+  <script src="js/timeline_and_playback.js?v=48"></script>
+  <script src="js/scene_inspector.js?v=53"></script>
   <script src="js/takes_and_history.js?v=51"></script>
   <script src="js/characters_studio.js?v=48"></script>
   <script src="js/char_mask_editor.js?v=2"></script>
   <script src="js/scene_ref_picker.js?v=2"></script>
   <script src="js/markers_and_prompts.js?v=45"></script>
   <script src="js/anchors_and_settings.js?v=51"></script>
-  <script src="js/anchors_studio.js?v=10"></script>
+  <script src="js/anchors_studio.js?v=11"></script>
   <script src="js/anchor_source_refs.js?v=4"></script>
   <script src="js/anchor_take_lightbox.js?v=2"></script>
-  <script src="js/anchor_and_char_takes.js?v=9"></script>
-  <script src="js/queue_engines.js?v=4"></script>
-  <script src="js/queue_and_console.js?v=47"></script>
-  <script src="js/master_and_export.js?v=48"></script>
+  <script src="js/anchor_and_char_takes.js?v=10"></script>
+  <script src="js/queue_engines.js?v=7"></script>
+  <script src="js/queue_and_console.js?v=50"></script>
+  <script src="js/master_and_export.js?v=49"></script>
   <script src="js/scenes_tab.js?v=53"></script>
-  <script src="js/fal_settings.js?v=1"></script>
+  <script src="js/fal_settings.js?v=2"></script>
   <script src="js/duet_repair.js?v=4"></script>
   <script src="js/video_roi_overlay.js?v=1"></script>
   <script src="js/clip_import.js?v=1"></script>
   <script src="js/scene_duplicate.js?v=2"></script>
+  <script src="js/seamless_chain.js?v=8"></script>
+  <script src="js/seamless_chain_live.js?v=1"></script>
+  <script src="js/inspector_tabs.js?v=2"></script>
   <script src="js/split_resizer.js?v=1"></script>
+  <script src="js/help_content_workflow.js?v=2"></script>
+  <script src="js/help_content_subwindows.js?v=2"></script>
+  <script src="js/help_studio.js?v=2"></script>
 </body>
 </html>
 

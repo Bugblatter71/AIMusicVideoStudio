@@ -61,7 +61,16 @@ def _load_raw_entries(proj_dir: Path) -> list[dict]:
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
         items = data.get("items") if isinstance(data, dict) else (data if isinstance(data, list) else [])
-        return [dict(x) for x in (items or []) if isinstance(x, dict)]
+        out: list[dict] = []
+        for x in items or []:
+            if not isinstance(x, dict):
+                continue
+            d = dict(x)
+            if not d.get("stage") and str(d.get("filename") or "").lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                d["stage"] = "anchor"
+                d.setdefault("frames", 1)
+            out.append(d)
+        return out
     except Exception:
         return []
 
@@ -92,6 +101,8 @@ def build_done_record_from_item(item: dict) -> dict | None:
         return None
 
     fn = str(item.get("filename") or f"{out_fn}.mp4")
+    is_img_fn = fn.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
+    stage = str(item.get("stage") or ("anchor" if is_img_fn else "")).strip().lower()
     backend = str(item.get("backend_override") or item.get("backend") or "local").strip().lower() or "local"
     rec = {
         "history_id": str(item.get("history_id") or (f"take:{item['take_id']}" if item.get("take_id") else f"{out_fn}@{round(comp_f, 3)}")),
@@ -105,20 +116,33 @@ def build_done_record_from_item(item: dict) -> dict | None:
         "needs_render": False,
         "completed_at": comp_f,
         "elapsed": item.get("elapsed"),
-        "model_type": item.get("model_type") or item.get("model") or "minimax_h3_fl2va_pruned_pdd",
+        "model_type": item.get("model_type") or item.get("model") or ("qwen_image_21_turbo_7B" if stage == "anchor" else "minimax_h3_fl2va_pruned_pdd"),
         "backend": backend,
         "fal_endpoint": item.get("fal_endpoint") or "",
         "resolution": item.get("resolution") or "",
         "reason": str(item.get("reason") or "COMPLETED"),
     }
+    if stage:
+        rec["stage"] = stage
+        rec["frames"] = int(item.get("frames") or 1)
+    for opt_k in ("anchor_id", "seed", "take_index", "take_total"):
+        if item.get(opt_k) is not None and item.get(opt_k) != "":
+            rec[opt_k] = item[opt_k]
     if item.get("take_id"):
         rec["take_id"] = item["take_id"]
     if item.get("take_number") is not None:
         rec["take_number"] = item["take_number"]
+    if isinstance(item.get("chunks_progress"), list) and len(item["chunks_progress"]) >= 2:
+        rec["chunk_count"] = int(item.get("chunk_count") or len(item["chunks_progress"]))
+        rec["chunks_progress"] = [{"id": str(c.get("id") or f"c{i:02d}"), "status": "rendered"} for i, c in enumerate(item["chunks_progress"], 1)]
+    elif int(item.get("chunk_count") or 0) >= 2:
+        rec["chunk_count"] = int(item["chunk_count"])
+    if item.get("continue_from"):
+        rec["continue_from"] = item["continue_from"]
     return rec
 
 
-_FILL_KEYS = ("elapsed", "duration", "fal_endpoint", "resolution", "take_id", "take_number", "scene_id", "pass", "model_type", "backend")
+_FILL_KEYS = ("stage", "anchor_id", "seed", "frames", "take_index", "take_total", "elapsed", "duration", "fal_endpoint", "resolution", "take_id", "take_number", "scene_id", "pass", "model_type", "backend", "chunk_count", "chunks_progress", "continue_from")
 
 
 def _match_distance(ex: dict, rec: dict) -> float | None:
@@ -132,14 +156,16 @@ def _match_distance(ex: dict, rec: dict) -> float | None:
     if bool(rec_tid) != bool(ex_tid):
         t_take, t_shadow = (ex_t, rec_t) if ex_tid else (rec_t, ex_t)
         return abs(t_shadow - t_take) if -5.0 <= (t_shadow - t_take) <= 60.0 else None
-    return abs(ex_t - rec_t) if abs(ex_t - rec_t) <= 5.0 else None
+    max_gap = 60.0 if (ex.get("stage") == "anchor" or rec.get("stage") == "anchor") else 5.0
+    return abs(ex_t - rec_t) if abs(ex_t - rec_t) <= max_gap else None
 
 
-def _merge_done_record(entries: list[dict], rec: dict) -> bool:
+def _merge_done_record(entries: list[dict], rec: dict, by_out: dict[str, list[dict]] | None = None) -> bool:
     if not rec:
         return False
+    cands = by_out.get(rec.get("output_filename") or "", ()) if by_out is not None else entries
     best_ex, best_dist = None, None
-    for ex in entries:
+    for ex in cands:
         dist = _match_distance(ex, rec)
         if dist is not None and (best_dist is None or dist < best_dist):
             best_ex, best_dist = ex, dist
@@ -163,15 +189,19 @@ def _merge_done_record(entries: list[dict], rec: dict) -> bool:
                 best_ex[k] = rv
                 changed = True
         return changed
-    entries.append(copy.deepcopy(rec))
+    new_e = copy.deepcopy(rec)
+    entries.append(new_e)
+    if by_out is not None:
+        by_out.setdefault(new_e.get("output_filename") or "", []).append(new_e)
     return True
 
 
 def _reconcile_entries(entries: list[dict]) -> tuple[list[dict], bool]:
     ordered = sorted(entries, key=lambda x: (0 if x.get("take_id") else 1, -float(x.get("completed_at") or 0.0)))
     reconciled: list[dict] = []
+    by_out: dict[str, list[dict]] = {}
     for e in ordered:
-        _merge_done_record(reconciled, e)
+        _merge_done_record(reconciled, e, by_out=by_out)
     return reconciled, len(reconciled) != len(entries)
 
 
@@ -218,10 +248,13 @@ def resolve_completion_meta(proj_dir: Path, out_fn: str, started_at: float, fall
         for key in (out_fn, f"{out_fn}.mp4", f"{out_fn}.jpg", f"{out_fn}.png"):
             info = (sh.get("scene_renders") or {}).get(key) or (sh.get("anchor_renders") or {}).get(key)
             if isinstance(info, dict) and float(info.get("completed_at") or 0.0) >= min_ts:
-                return {
+                res_m = {
                     "completed_at": round(float(info["completed_at"]), 3),
                     "elapsed": info.get("elapsed") if info.get("elapsed") is not None else fallback_elapsed,
                 }
+                if info.get("take_id"):
+                    res_m["take_id"] = info["take_id"]
+                return res_m
     return {"completed_at": fallback_ts, "elapsed": fallback_elapsed}
 
 
@@ -275,49 +308,152 @@ def _load_scene_durations(proj_dir: Path) -> dict[str, float]:
     return durs
 
 
+_SYNC_SIG_CACHE: dict[str, tuple[int, ...]] = {}
+
+
+def _load_anchor_stems(proj_dir: Path) -> dict[str, tuple[str, str]]:
+    out: dict[str, tuple[str, str]] = {}
+    jsons = [j for j in sorted(proj_dir.glob("*.json")) if not j.name.startswith(("state_hashes", "local_config"))]
+    if not jsons:
+        return out
+    try:
+        import re as _re
+        data = json.loads(jsons[-1].read_text(encoding="utf-8"))
+        for a in data.get("anchors", []):
+            fn = str(a.get("filename") or a.get("id") or "").strip()
+            if not fn:
+                continue
+            m = _re.match(r"^A(\d{1,2})([a-z]?)(?:[ _\-\.]|$)", Path(fn).name, _re.I)
+            aid = f"A{int(m.group(1)):02d}{(m.group(2) or '').lower()}".upper() if m else Path(fn).stem.upper()
+            out[aid] = (Path(fn).stem, Path(fn).suffix or ".jpg")
+    except Exception:
+        pass
+    return out
+
+
+def _sync_sig_pair(proj_dir: Path) -> tuple[int, ...]:
+    sigs: list[int] = []
+    for p in (
+        proj_dir / "work" / "takes_manifest.json",
+        proj_dir / "work" / "anchors" / "anchor_takes.json",
+        done_history_path(proj_dir),
+    ):
+        try:
+            st = p.stat()
+            sigs.extend((st.st_size, st.st_mtime_ns))
+        except OSError:
+            sigs.extend((0, 0))
+    return tuple(sigs)
+
+
 def _sync_from_takes_manifest(proj_dir: Path, entries: list[dict]) -> bool:
     mf_path = proj_dir / "work" / "takes_manifest.json"
-    if not mf_path.is_file():
+    amf_path = proj_dir / "work" / "anchors" / "anchor_takes.json"
+    if not mf_path.is_file() and not amf_path.is_file():
         return False
-    try:
-        mf = json.loads(mf_path.read_text(encoding="utf-8"))
-    except Exception:
+    sig = _sync_sig_pair(proj_dir)
+    if entries and _SYNC_SIG_CACHE.get(str(proj_dir)) == sig:
         return False
-    scenes = mf.get("scenes") if isinstance(mf, dict) else None
-    if not isinstance(scenes, dict):
-        return False
-    durs = _load_scene_durations(proj_dir)
     changed = False
-    for sid, sc_entry in scenes.items():
-        if not isinstance(sc_entry, dict):
-            continue
-        for tk in sc_entry.get("takes") or []:
-            if not isinstance(tk, dict):
-                continue
-            out_name = str(tk.get("out_name") or "").strip()
-            created_at = tk.get("created_at")
-            if not out_name or created_at is None:
-                continue
-            r_start, r_end = tk.get("render_start"), tk.get("render_end")
-            dur = round(float(r_end) - float(r_start), 2) if (r_start is not None and r_end is not None) else durs.get(sid)
-            tk_num = tk.get("take_number")
-            rec = build_done_record_from_item({
-                "output_filename": out_name,
-                "scene_id": tk.get("scene_id") or sid,
-                "pass": tk.get("pass_num"),
-                "duration": dur,
-                "completed_at": created_at,
-                "elapsed": tk.get("elapsed_s"),
-                "model_type": tk.get("model_type") or "",
-                "backend": tk.get("backend") or "local",
-                "fal_endpoint": tk.get("fal_endpoint") or "",
-                "resolution": tk.get("resolution") or "",
-                "take_id": tk.get("take_id"),
-                "take_number": tk_num,
-                "reason": f"Take {tk_num}" if tk_num else "COMPLETED",
-            })
-            if rec and _merge_done_record(entries, rec):
-                changed = True
+    by_out: dict[str, list[dict]] = {}
+    for ex in entries:
+        by_out.setdefault(ex.get("output_filename") or "", []).append(ex)
+
+    if mf_path.is_file():
+        try:
+            mf = json.loads(mf_path.read_text(encoding="utf-8"))
+        except Exception:
+            mf = {}
+        scenes = mf.get("scenes") if isinstance(mf, dict) else None
+        if isinstance(scenes, dict):
+            durs = _load_scene_durations(proj_dir)
+            for sid, sc_entry in scenes.items():
+                if not isinstance(sc_entry, dict):
+                    continue
+                for tk in sc_entry.get("takes") or []:
+                    if not isinstance(tk, dict):
+                        continue
+                    out_name = str(tk.get("out_name") or "").strip()
+                    created_at = tk.get("created_at")
+                    if not out_name or created_at is None:
+                        continue
+                    r_start, r_end = tk.get("render_start"), tk.get("render_end")
+                    dur = round(float(r_end) - float(r_start), 2) if (r_start is not None and r_end is not None) else durs.get(sid)
+                    tk_num = tk.get("take_number")
+                    snap = tk.get("scene_snapshot") if isinstance(tk.get("scene_snapshot"), dict) else {}
+                    snap_chunks = [c for c in (snap.get("chunks") or []) if isinstance(c, dict)]
+                    rec_in = {
+                        "output_filename": out_name,
+                        "scene_id": tk.get("scene_id") or sid,
+                        "pass": tk.get("pass_num"),
+                        "duration": dur,
+                        "completed_at": created_at,
+                        "elapsed": tk.get("elapsed_s"),
+                        "model_type": tk.get("model_type") or "",
+                        "backend": tk.get("backend") or "local",
+                        "fal_endpoint": tk.get("fal_endpoint") or "",
+                        "resolution": tk.get("resolution") or "",
+                        "take_id": tk.get("take_id"),
+                        "take_number": tk_num,
+                        "reason": f"Take {tk_num}" if tk_num else "COMPLETED",
+                    }
+                    if len(snap_chunks) >= 2:
+                        rec_in["chunk_count"] = len(snap_chunks)
+                        rec_in["chunks_progress"] = [{"id": str(c.get("id") or f"c{i:02d}"), "status": "rendered"} for i, c in enumerate(snap_chunks, 1)]
+                    cf = str(snap.get("continue_from") or "").strip()
+                    if cf and cf.lower() not in ("none", "off", "false", "null"):
+                        rec_in["continue_from"] = cf
+                    rec = build_done_record_from_item(rec_in)
+                    if rec and _merge_done_record(entries, rec, by_out=by_out):
+                        changed = True
+
+    if amf_path.is_file():
+        try:
+            amf = json.loads(amf_path.read_text(encoding="utf-8"))
+        except Exception:
+            amf = {}
+        anc_map = amf.get("anchors") if isinstance(amf, dict) else None
+        if isinstance(anc_map, dict):
+            anc_stems = _load_anchor_stems(proj_dir)
+            for aid_k, anc_entry in anc_map.items():
+                if not isinstance(anc_entry, dict):
+                    continue
+                takes_l = anc_entry.get("takes") if isinstance(anc_entry.get("takes"), list) else []
+                base_stem, ext = anc_stems.get(str(aid_k).upper(), (str(aid_k).upper(), ".jpg"))
+                for t_idx, tk in enumerate(takes_l, 1):
+                    if not isinstance(tk, dict):
+                        continue
+                    created_at = tk.get("created_at")
+                    seed_v = tk.get("seed")
+                    mt = str(tk.get("model_type") or "").strip()
+                    if created_at is None or not mt:
+                        continue
+                    out_stem = f"{base_stem}_s{seed_v}" if seed_v is not None else Path(str(tk.get("filename") or base_stem)).stem
+                    aid_disp = str(tk.get("aid") or aid_k)
+                    rec_in = {
+                        "stage": "anchor",
+                        "anchor_id": aid_disp,
+                        "scene_id": aid_disp,
+                        "output_filename": out_stem,
+                        "filename": f"{out_stem}{ext}",
+                        "seed": seed_v,
+                        "frames": 1,
+                        "duration": 0.0,
+                        "completed_at": created_at,
+                        "elapsed": tk.get("elapsed_s"),
+                        "model_type": mt,
+                        "backend": tk.get("backend") or "local",
+                        "resolution": tk.get("resolution") or "1920x1056",
+                        "take_id": tk.get("take_id"),
+                        "take_number": t_idx,
+                        "reason": f"Anchor Take {t_idx}" if t_idx else "COMPLETED",
+                    }
+                    rec = build_done_record_from_item(rec_in)
+                    if rec and _merge_done_record(entries, rec, by_out=by_out):
+                        changed = True
+
+    if not changed and entries:
+        _SYNC_SIG_CACHE[str(proj_dir)] = sig
     return changed
 
 
@@ -339,17 +475,24 @@ def record_done_items(srv, slug_or_dir, items, *, only_completed: bool = True) -
         entries, changed = _reconcile_entries(_load_raw_entries(proj_dir))
         if _sync_from_takes_manifest(proj_dir, entries):
             changed = True
+        by_out: dict[str, list[dict]] = {}
+        if seq:
+            for ex in entries:
+                by_out.setdefault(ex.get("output_filename") or "", []).append(ex)
         for it in seq:
             if not isinstance(it, dict):
                 continue
             if only_completed and it.get("status") != "completed":
                 continue
             rec = build_done_record_from_item(it)
-            if rec and _merge_done_record(entries, rec):
+            if rec and _merge_done_record(entries, rec, by_out=by_out):
                 changed = True
         entries, extra_clean = _reconcile_entries(entries)
         if changed or extra_clean:
-            return _save_raw_entries(proj_dir, entries)
+            saved = _save_raw_entries(proj_dir, entries)
+            _SYNC_SIG_CACHE[str(proj_dir)] = _sync_sig_pair(proj_dir)
+            return saved
+        _SYNC_SIG_CACHE[str(proj_dir)] = _sync_sig_pair(proj_dir)
         entries.sort(key=lambda x: float(x.get("completed_at") or 0.0), reverse=True)
         return entries
 
@@ -374,14 +517,21 @@ def get_done_queue_history(srv, slug_or_dir, current_queue: list[dict] | None = 
                     q_items = raw if isinstance(raw, list) else raw.get("queue", [])
                 except Exception:
                     q_items = []
+        by_out: dict[str, list[dict]] = {}
+        if q_items:
+            for ex in entries:
+                by_out.setdefault(ex.get("output_filename") or "", []).append(ex)
         for it in q_items or []:
             if isinstance(it, dict) and it.get("status") == "completed":
                 rec = build_done_record_from_item(it)
-                if rec and _merge_done_record(entries, rec):
+                if rec and _merge_done_record(entries, rec, by_out=by_out):
                     changed = True
         entries, extra_clean = _reconcile_entries(entries)
         if changed or extra_clean:
-            return _save_raw_entries(proj_dir, entries)
+            saved = _save_raw_entries(proj_dir, entries)
+            _SYNC_SIG_CACHE[str(proj_dir)] = _sync_sig_pair(proj_dir)
+            return saved
+        _SYNC_SIG_CACHE[str(proj_dir)] = _sync_sig_pair(proj_dir)
         entries.sort(key=lambda x: float(x.get("completed_at") or 0.0), reverse=True)
         return entries
 

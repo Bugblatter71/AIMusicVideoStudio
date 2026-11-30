@@ -20,7 +20,7 @@ Instead of scanning large files manually, use our CLI tools and `.agents/skills/
   ```bash
   python .agents/skills/mvg-dev-and-testing/scripts/verify_repo_health.py
   ```
-- **`mvg-queue-and-wan2gp`**: Queue evaluation rules, multi-engine scheduler diagnostics, CUDA OOM retry & `model_profiles.json` validation.
+- **`mvg-queue-and-wan2gp`**: Studio UI REST queue submission (`http://127.0.0.1:7860`), non-blocking render policy, multi-engine scheduler diagnostics, CUDA OOM retry & `model_profiles.json` validation.
   ```bash
   python .agents/skills/mvg-queue-and-wan2gp/scripts/diagnose_queue_state.py <project_slug>
   python .agents/skills/mvg-queue-and-wan2gp/scripts/validate_wgp_profile.py

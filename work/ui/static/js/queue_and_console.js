@@ -18,14 +18,14 @@ function setConsoleView(mode) {
 function formatActivePhaseLabel(task) {
   if (!task) return "Starting...";
   const isMultiWin = task.window_count && Number(task.window_count) > 1;
-  const winPrefix = isMultiWin && task.window_index ? `Window ${task.window_index}/${task.window_count} • ` : "";
+  const chPrefix = window.formatChunkPhasePrefix ? window.formatChunkPhasePrefix(task) : "", winPrefix = isMultiWin && task.window_index ? `Window ${task.window_index}/${task.window_count} • ` : "";
   const phaseLabel = task.raw_phase || task.phase || "Starting...";
   const rawPct = isMultiWin && task.window_pct != null ? task.window_pct : task.pct;
   const pctSuffix = rawPct !== null && rawPct !== undefined ? ` (${rawPct}%)` : "";
   if (task.total_steps && Number(task.total_steps) > 0) {
-    return `[${winPrefix}${phaseLabel}] Step ${task.step ?? 0}/${task.total_steps}${pctSuffix}`;
+    return `[${chPrefix}${winPrefix}${phaseLabel}] Step ${task.step ?? 0}/${task.total_steps}${pctSuffix}`;
   }
-  return `[${winPrefix}${phaseLabel}]${pctSuffix}`;
+  return `[${chPrefix}${winPrefix}${phaseLabel}]${pctSuffix}`;
 }
 
 function updateActiveProgressBarDOM(task) {
@@ -112,7 +112,7 @@ async function loadProjectQueue(slug = state.currentSlug) {
           const liveEng = (engStatus && (engStatus.state === "rendering" || engStatus.state === "cancelling")) ? engStatus : null;
           state.activeRenderTask = {
             idx: activeItem.idx, total: activeItem.total || state.renderQueue.length,
-            filename: activeItem.filename, reason: activeItem.reason,
+            filename: activeItem.filename, reason: activeItem.reason || liveEng?.reason, active_chunk: activeItem.active_chunk || liveEng?.active_chunk,
             model: activeItem.model_type || liveEng?.model,
             frames: activeItem.video_length || liveEng?.frames,
             resolution: activeItem.resolution || liveEng?.resolution,
@@ -137,6 +137,7 @@ async function loadProjectQueue(slug = state.currentSlug) {
 
       if (st) window.syncMultiEngineStatusUI?.(st);
       renderQueueUI();
+      window.syncSeamlessChainLive?.(engStatus || activeItem || {}, "load");
       if (isRunning && state.renderStartTime) updateRenderTimer(true);
     }
   } catch (err) {
@@ -282,11 +283,11 @@ function renderQueueUI() {
     const ctx = canvas.getContext("2d");
     if (ctx) {
       ctx.font = "500 11px monospace";
-      filtered.forEach((t) => { maxFnWidth = Math.max(maxFnWidth, ctx.measureText(t.filename || t.output_filename || "").width); });
+      filtered.forEach((t) => { const cTag = `${t.continue_from ? " 🔗←" + t.continue_from : ""}${Number(t.chunk_count) > 1 ? " 🧩" + t.chunk_count + "c" : ""}`; maxFnWidth = Math.max(maxFnWidth, ctx.measureText((t.filename || t.output_filename || "") + cTag).width); });
       ctx.font = "10px monospace";
       filtered.forEach((t) => { maxModelWidth = Math.max(maxModelWidth, ctx.measureText(getModelStr(t)).width); });
       ctx.font = "10px sans-serif";
-      filtered.forEach((t) => { maxReasonWidth = Math.max(maxReasonWidth, ctx.measureText(formatQueueReason(t.reason)).width); });
+      filtered.forEach((t) => { const rTxt = window.formatQueueChunkReason ? window.formatQueueChunkReason(t.reason, t, formatQueueReason) : formatQueueReason(t.reason); maxReasonWidth = Math.max(maxReasonWidth, ctx.measureText(rTxt).width); });
       ctx.font = "11px sans-serif";
       maxFnWidth = Math.max(maxFnWidth, ctx.measureText("File to Render").width);
       maxModelWidth = Math.max(maxModelWidth, ctx.measureText("Model").width);
@@ -339,17 +340,18 @@ function renderQueueUI() {
       const rowStyle = isRendering ? "background: rgba(56, 189, 248, 0.1); border-left: 3px solid #38bdf8;" : "border-bottom: 1px solid rgba(255, 255, 255, 0.04);";
       const scMatch = state.projectData?.scenes?.find((s) => s.id === t.scene_id);
       const durSec = t.duration != null ? Number(t.duration) : (scMatch ? Number(scMatch.end - scMatch.start) : 0);
-      const lenStr = t.stage === "anchor" ? "1 img" : (durSec > 0 ? `${durSec.toFixed(1)}s` : "—");
-      const estStr = !isDoneFilter && !isCompleted ? (isRendering ? (t.estimated_remaining_str || t.estimated_str || "") : (t.estimated_str || "")) : "";
+      const lenStr = (t.stage === "anchor" || /\.(jpg|jpeg|png|webp)$/i.test(t.filename || "")) ? "1 img" : (durSec > 0 ? `${durSec.toFixed(1)}s` : "—");
+      const _qEst = (!isDoneFilter && !isCompleted) ? window.resolveQueueItemEstimate?.(t, scMatch, isRendering) : null;
+      const estStr = _qEst ? _qEst.str : (!isDoneFilter && !isCompleted ? (isRendering ? (t.estimated_remaining_str || t.estimated_str || "") : (t.estimated_str || "")) : "");
       const cloudTitle = escapeHtml((t.fal_endpoint || "fal.ai") + (Array.isArray(t.fal_notes) && t.fal_notes.length ? " — " + t.fal_notes.join("; ") : ""));
       const estBadge = (!isDoneFilter && !isCompleted)
         ? ((t.backend === "fal" || t.backend === "minimax")
           ? `${estStr ? `<span style="color:#a78bfa;font-size:10px;">~${escapeHtml(estStr)}${isRendering ? " rem" : ""}</span> ` : ""}<span style="color:${t.backend === "minimax" ? "#c084fc" : "#38bdf8"};font-size:10px;background:${t.backend === "minimax" ? "rgba(168,85,247,0.16)" : "rgba(56,189,248,0.14)"};padding:1px 5px;border-radius:3px;" title="${cloudTitle}">${t.backend === "minimax" ? "🎥" : "☁️"} ${escapeHtml(t.cost_str || t.backend)}${t.auto_chunks > 1 ? ` · ${escapeHtml(t.auto_chunks)}x` : ""}</span>`
-          : (estStr ? `<span style="color: ${t.is_split_window ? "#f59e0b" : "#38bdf8"}; font-size: 10px;" title="Est. Render Time: ~${escapeHtml(estStr)} (${escapeHtml(t.frames || t.quantized_frames || "")}f${t.resolution ? `, ${escapeHtml(t.resolution)}` : ""}, ${escapeHtml(t.regime || "fast_vram")})">~${escapeHtml(estStr)}${isRendering ? " rem" : ""}${t.is_split_window ? "⚠️" : ""}</span>` : '<span style="color:#64748b;font-size:10px;">—</span>'))
+          : (estStr ? `<span style="color: ${(_qEst ? _qEst.isSplit : t.is_split_window) ? "#f59e0b" : "#38bdf8"}; font-size: 10px;" title="Est. Render Time: ~${escapeHtml(estStr)} (${escapeHtml(_qEst?.frames || t.frames || t.quantized_frames || "")}f${t.resolution ? `, ${escapeHtml(t.resolution)}` : ""}, ${escapeHtml(_qEst?.regime || t.regime || "fast_vram")})">~${escapeHtml(estStr)}${isRendering ? " rem" : ""}${(_qEst ? _qEst.isSplit : t.is_split_window) ? "⚠️" : ""}</span>` : '<span style="color:#64748b;font-size:10px;">—</span>'))
         : '<span style="color:#64748b;font-size:10px;">—</span>';
       const completedStr = isCompleted ? escapeHtml(formatCompletedAt(t.completed_at)) : (isRendering ? '<span style="color: #38bdf8;">Rendering...</span>' : "—");
       const elapsedStr = isCompleted ? escapeHtml(formatElapsed(t.elapsed)) : (isRendering && t.elapsed ? escapeHtml(formatElapsed(t.elapsed)) : "—");
-      const shortReason = escapeHtml(formatQueueReason(t.reason)), targetId = escapeHtml(t.filename || t.id || t.output_filename || "");
+      const shortReason = escapeHtml(window.formatQueueChunkReason ? window.formatQueueChunkReason(t.reason, t, formatQueueReason) : formatQueueReason(t.reason)), targetId = escapeHtml(t.filename || t.id || t.output_filename || "");
       const escFn = escapeHtml(t.filename || t.output_filename || "");
 
       const curUnit = allUnits.find((u) => u.includes(t)), movIdx = isQueued ? movableUnits.indexOf(curUnit) : -1;
@@ -381,12 +383,12 @@ function renderQueueUI() {
       const escModel = escapeHtml(getModelStr(t)), unitSid = t.stage === "anchor" ? (t.output_filename || t.scene_id || "") : (t.scene_id || "");
       return `<tr data-id="${targetId}" data-unit-sid="${escapeHtml(String(unitSid).toUpperCase())}" data-is-queued="${isQueued ? '1' : '0'}" data-is-rendering="${isRendering ? '1' : '0'}" draggable="${canDrag ? 'true' : 'false'}" style="${rowStyle}; user-select: none;">
         ${gripCol}
-        <td style="padding: 6px 10px; width: ${fnColWidth}px; font-weight: 500;"><div style="color: ${isRendering ? "#38bdf8" : isCompleted ? "#10b981" : "var(--text-main)"}; font-family: monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${escFn}">${escFn}</div></td>
+        <td style="padding: 6px 10px; width: ${fnColWidth}px; font-weight: 500;"><div style="color: ${isRendering ? "#38bdf8" : isCompleted ? "#10b981" : "var(--text-main)"}; font-family: monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${escFn}">${escFn}${window.renderQueueChainBadge ? window.renderQueueChainBadge(t) : ""}</div>${window.renderQueueRowSubline ? window.renderQueueRowSubline(t) : ""}</td>
         ${window.renderQueueEngineCell ? window.renderQueueEngineCell(t) : `<td style="padding: 6px 8px; width: 118px;">${escapeHtml(t.backend || "local")}</td>`}
         <td style="padding: 6px 8px; width: ${modelColWidth}px;"><div style="color: #7dd3fc; font-size: 10px; font-family: monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${escModel}">${escModel}</div></td>
         <td style="padding: 6px 10px; width: ${lenColWidth}px; color: var(--text-muted); font-family: monospace; white-space: nowrap;">${lenStr}</td>
         ${!isDoneFilter ? `<td class="queue-est-col" style="padding: 6px 8px; width: ${estColWidth}px; font-family: monospace;">${estBadge}</td>` : ''}
-        <td style="padding: 6px 10px; width: 95px; white-space: nowrap;">${statusBadge}</td>
+        <td style="padding: 6px 10px; width: 95px; white-space: nowrap;">${window.renderQueueChunkStatusBadge ? window.renderQueueChunkStatusBadge(t, statusBadge) : statusBadge}</td>
         ${timeCols}${reasonCol}${actionsCol}<td style="width: auto;"></td>
       </tr>`;
     })
@@ -432,15 +434,14 @@ function handleQueueSSEEvent(line, evSlug = "") { if (window.isQueueEventForCurr
         state.activeRenderTask.total = state.renderQueue.length;
         window.reconcileSseActiveTask?.(match, evBackend);
       }
-      window.handleMultiEngineSSEEvent?.(tag, payload);
-      renderQueueUI();
+      window.handleMultiEngineSSEEvent?.(tag, payload); renderQueueUI(); window.syncSeamlessChainLive?.(payload, tag);
     } else if (tag === "[QUEUE_PROGRESS]") {
       if (state.activeRenderTask && (!fnKey || state.activeRenderTask.filename === fnKey)) {
         Object.assign(state.activeRenderTask, {
           phase: payload.phase, raw_phase: payload.raw_phase, pct: payload.pct,
           window_pct: payload.window_pct !== undefined ? payload.window_pct : payload.pct,
           step: payload.step, total_steps: payload.total_steps,
-          window_index: payload.window_index, window_count: payload.window_count,
+          window_index: payload.window_index, window_count: payload.window_count, reason: payload.reason ?? state.activeRenderTask.reason, active_chunk: payload.active_chunk || state.activeRenderTask.active_chunk,
         });
       }
       const activeFn = payload.filename || state.activeRenderTask?.filename || "";
@@ -463,8 +464,9 @@ function handleQueueSSEEvent(line, evSlug = "") { if (window.isQueueEventForCurr
       // Direct DOM update for 60fps performance
       if (!state.activeRenderTask || !fnKey || state.activeRenderTask.filename === fnKey) updateActiveProgressBarDOM(payload);
       window.handleMultiEngineSSEEvent?.(tag, payload);
+      window.syncSeamlessChainLive?.(payload, tag);
       const rowBadge = document.querySelector(".active-row-progress-badge");
-      if (rowBadge) rowBadge.textContent = "⚡ Rendering";
+      if (rowBadge && !rowBadge.dataset?.chunkBadge) rowBadge.textContent = "⚡ Rendering";
     } else if (tag === "[QUEUE_CANCEL]") {
       if (fnKey) state.sseTaskStatuses.delete(fnKey);
       if (stemKey) state.sseTaskStatuses.delete(stemKey);
@@ -479,7 +481,7 @@ function handleQueueSSEEvent(line, evSlug = "") { if (window.isQueueEventForCurr
       if (stemKey) state.sseTaskStatuses.set(stemKey, { status: "completed", elapsed: payload.elapsed });
 
       const match = findQueueItem();
-      if (match) Object.assign(match, { status: "completed", needs_render: false, elapsed: payload.elapsed, completed_at: payload.completed_at || Math.floor(Date.now() / 1000), ...(payload.take_id ? { take_id: payload.take_id, take_number: payload.take_number } : {}) });
+      if (match) Object.assign(match, { status: "completed", _fromSse: true, needs_render: false, elapsed: payload.elapsed, completed_at: payload.completed_at || Math.floor(Date.now() / 1000), ...(payload.take_id ? { take_id: payload.take_id, take_number: payload.take_number } : {}) });
       if (payload.activated === false) showToast?.(`🎬 Take ${payload.take_number || ""} saved to Vault (kept existing "Use" take active)`);
       window.recordDoneQueueItem?.(match || { filename: fnKey, output_filename: stemKey }, payload);
       window.handleMultiEngineSSEEvent?.(tag, payload);
@@ -544,17 +546,16 @@ function renderClockAndEta() {
   const etaBadgeEl = document.getElementById("activeTaskEtaBadge");
   if (etaBadgeEl && state.activeRenderTask && typeof formatDurationEstimate === "function") {
     const actItem = (state.renderQueue || []).find((x) => x.filename === state.activeRenderTask.filename) || (state.renderQueue || []).find((x) => x.status === "rendering");
-    const baseEst = Number(actItem?.estimated_seconds || 0);
+    const _qEst = actItem ? window.resolveQueueItemEstimate?.(actItem, state.projectData?.scenes?.find((s) => s.id === actItem.scene_id), false) : null;
+    const baseEst = Number(_qEst?.seconds || actItem?.estimated_seconds || 0);
     if (baseEst > 0) {
       const pct = Number(state.activeRenderTask.pct || 0), step = Number(state.activeRenderTask.step || 0);
-      if (state.activeRenderTask.phase === "completed" || pct >= 99.5) {
-        etaBadgeEl.textContent = "⏱ Finishing...";
-      } else {
-        let remSec = Math.max(5, baseEst - elapsedSec);
-        if (step >= 1 && pct >= 5.0 && pct < 99.0 && elapsedSec > 0) {
-          const pFrac = Math.max(0.05, Math.min(0.99, pct / 100.0)), w = Math.pow(pFrac, 1.2);
-          remSec = Math.max(5, (1.0 - w) * baseEst + w * (elapsedSec / pFrac) - elapsedSec);
-        }
+      const chRem = window.computeChunkedRemainingSec?.(actItem, state.activeRenderTask, elapsedSec, _qEst);
+      if (chRem != null) etaBadgeEl.textContent = `⏱ Rem: ~${formatDurationEstimate(chRem)}`;
+      else if (state.activeRenderTask.phase === "completed" || pct >= 99.5) etaBadgeEl.textContent = "⏱ Finishing...";
+      else {
+        const pFrac = (step >= 1 && pct >= 5.0 && pct < 99.0 && elapsedSec > 0) ? Math.max(0.05, Math.min(0.99, pct / 100.0)) : 0;
+        const remSec = pFrac ? Math.max(5, (1.0 - Math.pow(pFrac, 1.2)) * baseEst + Math.pow(pFrac, 1.2) * (elapsedSec / pFrac) - elapsedSec) : Math.max(5, baseEst - elapsedSec);
         etaBadgeEl.textContent = `⏱ Rem: ~${formatDurationEstimate(remSec)}`;
       }
     }
@@ -584,8 +585,9 @@ async function updateRenderTimer(skipPoll = false) {
             pct: eng.pct !== undefined ? eng.pct : null, window_pct: eng.window_pct !== undefined ? eng.window_pct : (eng.pct ?? null),
             phase: eng.phase || state.activeRenderTask.phase, raw_phase: eng.raw_phase || state.activeRenderTask.raw_phase,
             window_index: eng.window_index || state.activeRenderTask.window_index, window_count: eng.window_count || state.activeRenderTask.window_count,
+            reason: eng.reason || state.activeRenderTask.reason, active_chunk: eng.active_chunk || state.activeRenderTask.active_chunk,
           });
-          updateActiveProgressBarDOM(state.activeRenderTask);
+          updateActiveProgressBarDOM(state.activeRenderTask); window.syncSeamlessChainLive?.(eng, "poll");
         }
       }
     } catch (e) {
@@ -605,10 +607,8 @@ function initLogStream() {
         if (data.text.includes("[MASTER_LOCKED]")) { window.handleMasterStitchSSE?.(data.text); showToast("⚠️ Master video is locked by a video player. Close your player and restitch.", 9000); return; }
         if (data.text.includes("[MASTER_ERROR]")) { window.handleMasterStitchSSE?.(data.text); showToast("❌ Master video restitch failed. See terminal logs.", 6000); return; }
         if (data.text.includes("[ANCHORS_UPDATED]")) { showToast("🎨 Anchor image updated!"); refreshProjectAssets(true); return; }
-        if (data.text.includes("[UPSCALE_DONE]") || data.text.includes("[REPAIR_LIPSYNC_DONE]")) {
-          window.handleCompletedAssetSSE?.(data.text.includes("[UPSCALE_DONE]") ? "[UPSCALE_DONE]" : "[REPAIR_LIPSYNC_DONE]", data.text);
-          return;
-        }
+        if (data.text.includes("[CHUNKS_UPDATED]")) { window.handleChunksUpdatedSSE?.(data.text); return; }
+        if (data.text.includes("[UPSCALE_DONE]") || data.text.includes("[REPAIR_LIPSYNC_DONE]")) { window.handleCompletedAssetSSE?.(data.text.includes("[UPSCALE_DONE]") ? "[UPSCALE_DONE]" : "[REPAIR_LIPSYNC_DONE]", data.text); return; }
         const queueIdx = data.text.indexOf("[QUEUE_");
         if (queueIdx !== -1) {
           handleQueueSSEEvent(data.text.slice(queueIdx), data.slug || "");

@@ -189,8 +189,18 @@ function updateMasterVideoUI(forceReload = false) {
     const qs = [mtime ? `t=${mtime}` : "", nonce].filter(Boolean).join("&");
     const newSrc = `/media/${state.currentSlug}/master${qs ? `?${qs}` : ""}`;
     const currentSrc = player.getAttribute("data-loaded-src") || player.getAttribute("src") || "";
+    const masterTab = document.getElementById("tab-master");
+    const isMasterActive = (masterTab?.classList && typeof masterTab.classList.contains === "function")
+      ? masterTab.classList.contains("active")
+      : true;
 
-    if (currentSrc !== newSrc || forceReload) {
+    if (!isMasterActive && !forceReload) {
+      if (currentSrc && currentSrc !== newSrc) {
+        try { player.pause?.(); } catch (e) {}
+        player.removeAttribute("src");
+        player.removeAttribute("data-loaded-src");
+      }
+    } else if (currentSrc !== newSrc || forceReload) {
       const wasPlaying = Boolean(state._masterWasPlaying ?? !player.paused);
       const prevTime = Number(state._masterPrevTime ?? player.currentTime) || 0;
       delete state._masterWasPlaying;
@@ -569,20 +579,9 @@ function syncTakesHeaderStatusPill() {
 
 function refreshInspectorCollapsibleBadges(sc) {
   if (!sc || typeof document === "undefined" || !document.querySelector) return;
-  const fBadges = document.querySelector('[data-insp-badges="filters"]');
+  const fBadges = document.getElementById("inspFiltersSummaryBadges") || document.querySelector('[data-insp-badges="filters"]');
   if (fBadges) fBadges.innerHTML = buildAdvSummaryBadgesHtml(sc);
-
-  const pBadges = document.querySelector('[data-insp-badges="prompts"]');
-  if (pBadges) {
-    const isMod = sc.prompt_mode === "components";
-    const isTwo = typeof isTwoPassScene === "function" ? isTwoPassScene(sc) : false;
-    const markers = (state.projectData?.markers || []).filter((m) => Number(m.time) >= Number(sc.start) - 0.05 && Number(m.time) <= Number(sc.end) + 0.05);
-    const snippet = (isTwo ? `P1: ${sc.prompt_m || ""} | P2: ${sc.prompt_f || ""}` : (sc.prompt || "")).replace(/\s+/g, " ").trim();
-    const parts = [`<span class="scene-badge-pill" style="background:rgba(37,99,235,0.22);color:#93c5fd;">${isMod ? "🧩 Modular" : "📝 Raw"}</span>`];
-    if (markers.length) parts.push(`<span class="scene-badge-pill" style="background:rgba(245,158,11,0.2);color:#fcd34d;">🚩 ${markers.length} marker${markers.length > 1 ? "s" : ""}</span>`);
-    if (snippet) parts.push(`<span style="color:#94a3b8;font-family:monospace;font-size:10px;max-width:240px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${_escHtml(snippet)}</span>`);
-    pBadges.innerHTML = parts.join("");
-  }
+  window.refreshInspectorTabBadges?.(sc);
   syncTakesHeaderStatusPill();
 }
 
@@ -591,67 +590,22 @@ function initInspectorCollapsibleGroups() {
   const inspForm = document.getElementById("inspectorForm");
   if (!inspForm || !inspForm.parentNode || inspForm.dataset?.collapsiblesMounted === "1") return;
   inspForm.dataset.collapsiblesMounted = "1";
-  const st = getInspCollapseState();
 
-  const fRow = document.getElementById("sceneFiltersRow");
-  const padGrp = document.getElementById("sceneRenderPaddingGroup");
-  if (fRow?.parentNode) {
-    const { sec, body } = createCollapsibleSection("inspectorGroupFilters", "filters", "🎛️ Padding, 1x Refiner &amp; Look Filters");
-    const fBadge = document.getElementById("sceneFiltersBadge");
-    if (fBadge) sec.querySelector('[data-insp-title-wrap="filters"]')?.appendChild(fBadge);
-    fRow.parentNode.insertBefore(sec, fRow);
-    if (padGrp) { padGrp.style.marginBottom = "8px"; body.appendChild(padGrp); }
-    fRow.style.marginTop = "0"; fRow.style.marginBottom = "0";
-    body.appendChild(fRow);
-    setInspSectionCollapsed("filters", st.filters);
-  }
-
-  const mBar = document.getElementById("sceneMarkersBar");
-  if (mBar?.parentNode) {
-    const { sec, body } = createCollapsibleSection("inspectorGroupPrompts", "prompts", "📝 Scene Prompts &amp; Cue Markers");
-    mBar.parentNode.insertBefore(sec, mBar);
-    mBar.style.marginTop = "0";
-    ["sceneMarkersBar", "promptModeHeaderBar", "singlePromptGroup", "duetPromptsGroup", "modularPromptsGroup"].forEach((id) => {
-      const node = document.getElementById(id);
-      if (node) body.appendChild(node);
-    });
-    setInspSectionCollapsed("prompts", st.prompts);
-  }
-
-  const mountInnerCollapse = (rootId, key, stopTargetEl) => {
-    const root = document.getElementById(rootId);
-    if (!root || !root.firstElementChild) return;
-    const hdr = root.firstElementChild;
-    hdr.dataset.inspHeader = key;
-    hdr.style.cursor = "pointer"; hdr.style.userSelect = "none";
-    const caret = document.createElement("span");
-    caret.dataset.inspCaret = key; caret.style.cssText = "color:#94a3b8;font-size:11px;";
-    hdr.firstElementChild?.prepend(caret);
-    if (stopTargetEl) stopTargetEl.addEventListener("click", (e) => e.stopPropagation());
-    const body = document.createElement("div");
-    body.dataset.inspBody = key;
-    Array.from(root.children).slice(1).forEach((ch) => body.appendChild(ch));
-    root.appendChild(body);
-    hdr.addEventListener("click", () => setInspSectionCollapsed(key, !getInspCollapseState()[key]));
-    return hdr;
-  };
-
-  const negGrp = document.getElementById("sceneNegativePromptGroup");
-  mountInnerCollapse("sceneNegativePromptGroup", "negatives", negGrp?.firstElementChild?.lastElementChild);
-  setInspSectionCollapsed("negatives", st.negatives);
-
-  const takesHdr = mountInnerCollapse("sceneTakesTray", "takes", document.getElementById("btnRestoreTake"));
-  if (takesHdr?.firstElementChild) {
+  const takesHdr = document.querySelector("#sceneTakesTray > div:first-child");
+  if (takesHdr?.firstElementChild && !document.getElementById("takesHeaderStatusPill")) {
     const pill = document.createElement("span");
-    pill.id = "takesHeaderStatusPill"; pill.className = "scene-badge-pill"; pill.style.display = "none";
+    pill.id = "takesHeaderStatusPill";
+    pill.className = "scene-badge-pill";
+    pill.style.display = "none";
     takesHdr.firstElementChild.appendChild(pill);
   }
-  setInspSectionCollapsed("takes", st.takes);
 
   const diffEl = document.getElementById("takeDiffSummary");
   if (diffEl && typeof MutationObserver === "function") {
     new MutationObserver(syncTakesHeaderStatusPill).observe(diffEl, { childList: true, subtree: true, characterData: true });
   }
+
+  window.initInspectorTabs?.();
 
   let badgeTmr = null;
   const schedBadges = () => {
@@ -780,7 +734,7 @@ function applyInspectorLockState(sc) {
   if (!inspForm) return;
   inspForm.classList?.toggle("is-locked", locked);
   inspForm.querySelectorAll?.("input, select, textarea, button").forEach((el) => {
-    const keep = el.id === "sceneTakeSelect" || el.classList?.contains("btn-take-preview");
+    const keep = el.id === "sceneTakeSelect" || el.classList?.contains("btn-take-preview") || el.classList?.contains("insp-tab-btn");
     el.disabled = keep ? false : (locked || el.dataset?.forceDisabled === "1");
   });
   ["btnClearEndAnchor", "btnMatchNextAnchor", "btnResetScenePadding"].forEach((id) => {

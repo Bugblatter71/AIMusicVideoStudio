@@ -18,7 +18,7 @@ from .media_utils import (
     resolve_ffmpeg_path,
     resolve_path,
 )
-from .project_paths import resolve_master_audio_path
+from .project_paths import relativize_project_path, resolve_master_audio_path
 from .prompts import (
     adapt_video_prompt,
     build_ref2va_prompt,
@@ -149,7 +149,7 @@ class ProjectContext:
 
         self.master_audio = resolve_master_audio_path(self.project_dir, proj.get("master_audio"))
         self.master_output_template = proj.get("master_output", "All_Or_Nothing_Master_{resolution}_{fps}fps.mp4")
-        self.master_output = resolve_path(self.project_dir, self.master_output_template)
+        self.master_output = self._project_subpath(self.master_output_template)
         self.stems = {
             k: resolve_path(self.project_dir, v)
             for k, v in proj.get("stems", {}).items()
@@ -166,14 +166,14 @@ class ProjectContext:
                             self.stems[af.name] = af
 
         dirs = proj.get("directories", {})
-        self.anchors_dir = resolve_path(self.project_dir, dirs.get("anchors", "work/anchors"))
-        self.audio_dir = resolve_path(self.project_dir, dirs.get("audio_slices", "work/audio"))
-        self.masks_dir = resolve_path(self.project_dir, dirs.get("masks", "work/masks"))
-        self.jobs_dir = resolve_path(self.project_dir, dirs.get("jobs", "work/jobs"))
-        self.renders_dir = resolve_path(self.project_dir, dirs.get("renders", "work/renders"))
-        self.trimmed_dir = resolve_path(self.project_dir, dirs.get("trimmed", "work/trimmed"))
+        self.anchors_dir = self._project_subpath(dirs.get("anchors", "work/anchors"))
+        self.audio_dir = self._project_subpath(dirs.get("audio_slices", "work/audio"))
+        self.masks_dir = self._project_subpath(dirs.get("masks", "work/masks"))
+        self.jobs_dir = self._project_subpath(dirs.get("jobs", "work/jobs"))
+        self.renders_dir = self._project_subpath(dirs.get("renders", "work/renders"))
+        self.trimmed_dir = self._project_subpath(dirs.get("trimmed", "work/trimmed"))
         self.generate_review_strips = bool(proj.get("generate_review_strips", False))
-        self.strips_dir = resolve_path(self.project_dir, dirs.get("review_strips", "work/frames"))
+        self.strips_dir = self._project_subpath(dirs.get("review_strips", "work/frames"))
 
         for d in (self.anchors_dir, self.audio_dir, self.masks_dir, self.jobs_dir, self.renders_dir, self.trimmed_dir):
             d.mkdir(parents=True, exist_ok=True)
@@ -292,6 +292,13 @@ class ProjectContext:
         """
         if not self.anchors_dir.exists():
             return {}
+        try:
+            dir_mtime_ns = self.anchors_dir.stat().st_mtime_ns
+        except OSError:
+            dir_mtime_ns = 0
+        cached = getattr(self, "_anchor_disk_cache", None)
+        if cached and cached[0] == dir_mtime_ns:
+            return dict(cached[1])
         res: dict[str, Path] = {}
         exts = {".jpg", ".jpeg", ".png", ".webp"}
         for p in sorted(self.anchors_dir.iterdir()):
@@ -299,7 +306,8 @@ class ProjectContext:
                 aid = extract_anchor_id(p.name)
                 if re.match(r"^A\d{2}[a-z]?$", aid, re.IGNORECASE):
                     res[aid] = p
-        return res
+        self._anchor_disk_cache = (dir_mtime_ns, res)
+        return dict(res)
 
     def resolve_anchor_path(self, ref_or_sp: str | dict | Path) -> tuple[str, Path]:
         """Given an anchor spec dict, a filename string, or an anchor ID (e.g. 'A01'):
@@ -446,7 +454,11 @@ class ProjectContext:
             if f"_{res_str}" not in stem:
                 stem = f"{stem}_{res_str}"
             formatted = f"{stem}{p.suffix}"
-        self.master_output = resolve_path(self.project_dir, formatted)
+        self.master_output = self._project_subpath(formatted)
+
+    def _project_subpath(self, raw: str | Path) -> Path:
+        p = Path(raw)
+        return p if p.is_absolute() else (self.project_dir / p).resolve()
 
     def set_resolution(self, val: Any):
         """Switches project resolution and recalculates master output path."""
@@ -471,7 +483,7 @@ class ProjectContext:
             if not isinstance(disk, dict): disk = {}
             partial = bool(updated_keys or updated_sections)
             out = dict(disk) if partial else dict(state)
-            secs = ("tasks", "task_hashes", "task_settings", "settings_store", "scene_renders", "anchors", "anchor_file_hashes", "trim_cache")
+            secs = ("tasks", "task_hashes", "task_settings", "settings_store", "scene_renders", "anchor_renders", "anchors", "anchor_file_hashes", "trim_cache")
             for sec in secs:
                 if updated_sections and sec not in updated_sections: continue
                 src = state.get(sec)
@@ -584,7 +596,9 @@ class ProjectContext:
 
     def slice_stereo_audio(self, src_l: Path | None, src_r: Path | None, start_s: float, dur_s: float, out_wav: Path):
         expected_size = round(dur_s * 176400) + 44
-        sig = f"{start_s:.3f}:{dur_s:.3f}:{src_l}:{src_r}"
+        l_tag = relativize_project_path(src_l, self.project_dir) if src_l else None
+        r_tag = relativize_project_path(src_r, self.project_dir) if src_r else None
+        sig = f"{start_s:.3f}:{dur_s:.3f}:{l_tag}:{r_tag}"
         meta = out_wav.with_suffix(".slice")
         if out_wav.exists() and abs(out_wav.stat().st_size - expected_size) < 4000:
             if not meta.exists() or meta.read_text(encoding="utf-8").strip() == sig: return
@@ -666,6 +680,7 @@ class ProjectContext:
         image_refs: list[Path | str] | None = None, image_end: Path | None = None,
         negative_prompt: str | None = None, sc: dict | None = None,
         pass_num: int | None = None, resolution: str | None = None,
+        video_source: Path | None = None, overlap_frames: int | None = None,
     ) -> dict:
         vshared = self.video_shared_cfg
         expanded = expand_variables(prompt, self.variables)
@@ -782,6 +797,9 @@ class ProjectContext:
             task["masking_strength"] = rspec.get("masking_strength", vshared.get("masking_strength", 1.0))
         if ltx_ref:
             apply_ltx2_ref_mode(self, task, rspec=rspec, sc=sc, raw_prompt=prompt, image_start=image_start, image_refs=image_refs, has_end=has_end, video_guide=video_guide, video_mask=video_mask)
+        if video_source is not None and Path(video_source).exists():
+            from .seamless_chain import configure_continuation_task
+            configure_continuation_task(task, Path(video_source), overlap_frames or int(task.get("sliding_window_overlap") or 18), has_end=has_end)
         from .fal_catalog import attach_fal_task_meta
         attach_fal_task_meta(self, task, sc=sc, rspec=rspec, pass_num=pass_num, stage="video")
         return task

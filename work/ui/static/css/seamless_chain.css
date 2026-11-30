@@ -1,0 +1,196 @@
+/* Seamless Clip Chaining & Sub-Chunks Card Styling */
+.seamless-chain-card {
+  margin-top: 10px;
+  padding: 10px 12px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  border-radius: 6px;
+}
+.seamless-chain-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+}
+.seamless-chain-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.seamless-chain-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: #7dd3fc;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.seamless-chain-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 4px;
+  background: #1e293b;
+  color: #94a3b8;
+  border: 1px solid #334155;
+}
+.seamless-chain-badge.active {
+  background: rgba(14, 165, 233, 0.18);
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.45);
+}
+.seamless-chain-badge.warn {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.45);
+}
+.seamless-chain-body {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(51, 65, 85, 0.65);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.seamless-chain-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: flex-end;
+}
+.seamless-chain-row .form-group {
+  margin-bottom: 0;
+}
+.seamless-chain-warn-box {
+  padding: 6px 9px;
+  border-radius: 5px;
+  font-size: 11px;
+  color: #fde68a;
+  background: rgba(120, 53, 15, 0.35);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+}
+.seamless-chunks-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid #334155;
+  border-radius: 5px;
+}
+.seamless-chunks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.seamless-chunk-item {
+  display: grid;
+  grid-template-columns: 142px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: start;
+  padding: 8px 10px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid #334155;
+  border-radius: 5px;
+}
+.seamless-chunk-item > div:first-child {
+  min-width: 0;
+  overflow: hidden;
+}
+.seamless-chunk-item [data-chunk-pill] {
+  display: block;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.seamless-chunk-item.rendered {
+  border-color: rgba(16, 185, 129, 0.45);
+}
+.seamless-chunk-item.rendering {
+  border-color: rgba(56, 189, 248, 0.75);
+  background: rgba(14, 116, 144, 0.14);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.2);
+}
+.seamless-chunk-mini-bar {
+  height: 4px;
+  border-radius: 3px;
+  background: rgba(15, 23, 42, 0.9);
+  margin-top: 4px;
+  overflow: hidden;
+}
+.seamless-chunk-mini-bar > div {
+  height: 100%;
+  background: linear-gradient(90deg, #0ea5e9, #38bdf8);
+  transition: width 0.25s ease;
+}
+.queue-chunk-subline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+}
+.queue-chunk-pill {
+  font-size: 9px;
+  padding: 0px 5px;
+  border-radius: 3px;
+  border: 1px solid rgba(100, 116, 139, 0.45);
+  color: #cbd5e1;
+  background: rgba(15, 23, 42, 0.7);
+  white-space: nowrap;
+}
+.queue-chunk-pill.done {
+  border-color: rgba(16, 185, 129, 0.5);
+  color: #6ee7b7;
+  background: rgba(6, 78, 59, 0.35);
+}
+.queue-chunk-pill.active {
+  border-color: rgba(56, 189, 248, 0.7);
+  color: #7dd3fc;
+  background: rgba(14, 116, 144, 0.35);
+  font-weight: 600;
+}
+.seamless-chunk-strip {
+  width: 138px;
+  height: 42px;
+  object-fit: cover;
+  border-radius: 3px;
+  border: 1px solid #1e293b;
+  background: #020617;
+  display: block;
+  margin-top: 4px;
+}
+.seamless-chunk-meta {
+  font-size: 11px;
+  font-weight: 600;
+  color: #e2e8f0;
+}
+.seamless-chunk-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.seamless-chunk-prompt {
+  width: 100%;
+  min-height: 52px;
+  box-sizing: border-box;
+  font-family: monospace;
+  font-size: 11px;
+  line-height: 1.4;
+  padding: 5px 7px;
+  background: #020617;
+  color: #e2e8f0;
+  border: 1px solid #334155;
+  border-radius: 4px;
+  overflow-y: hidden;
+  resize: vertical;
+}
+.seamless-chunk-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-end;
+}

@@ -346,9 +346,10 @@ if __name__ == "__main__":
         except Exception:
             pass
     port = 7860
+    open_browser = "--open-browser" in sys.argv[1:]
     for i, a in enumerate(sys.argv[1:]):
         if a in ("--port", "-p") and i + 1 < len(sys.argv[1:]):
             port = int(sys.argv[1:][i + 1])
     if "--dummy" in sys.argv[1:]:
         dummy_render_mode = True
-    run_server(port)
+    run_server(port, open_browser=open_browser)

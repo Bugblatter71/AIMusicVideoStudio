@@ -237,6 +237,17 @@ def split_scene_in_project_data(
         if k in scene2 and isinstance(scene2[k], int):
             scene2[k] += 1
 
+    # Re-slice valid intra-scene sub-chunks cleanly across the split boundary (drop partial/invalid chunks)
+    raw_chunks = [c for c in (target_scene.get("chunks") or []) if isinstance(c, dict)]
+    if raw_chunks:
+        split_off = round(split_time - start, 3)
+        c1_list = [{**copy.deepcopy(c), "id": f"c{i:02d}"} for i, c in enumerate([c for c in raw_chunks if float(c.get("end_offset", 0.0)) <= split_off + 0.05], 1)]
+        c2_list = [{**copy.deepcopy(c), "id": f"c{i:02d}", "start_offset": round(float(c.get("start_offset", 0.0)) - split_off, 3), "end_offset": round(float(c.get("end_offset", 0.0)) - split_off, 3)} for i, c in enumerate([c for c in raw_chunks if float(c.get("start_offset", 0.0)) >= split_off - 0.05], 1)]
+        if len(c1_list) >= 2: scene1["chunks"] = c1_list
+        else: scene1.pop("chunks", None)
+        if len(c2_list) >= 2: scene2["chunks"] = c2_list
+        else: scene2.pop("chunks", None)
+
     scenes[target_idx : target_idx + 1] = [scene1, scene2]
     return data, scene1, scene2
 
@@ -271,6 +282,10 @@ def delete_scene_in_project_data(
     target_idx = _find_scene_index(scenes, scene_id)
 
     deleted_scene = scenes.pop(target_idx)
+    del_id_u = str(deleted_scene.get("id") or scene_id).strip().upper()
+    for rem in scenes:
+        if isinstance(rem, dict) and str(rem.get("continue_from") or "").strip().upper() == del_id_u:
+            rem.pop("continue_from", None)
 
     if close_gap and scenes:
         if target_idx == 0:

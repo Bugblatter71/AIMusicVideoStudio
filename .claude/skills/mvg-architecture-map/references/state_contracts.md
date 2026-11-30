@@ -79,7 +79,8 @@ Latest sorted non-`state_hashes*.json` JSON inside `projects/<slug>/` is loaded 
 - `GET /api/projects`, `GET /api/project/<slug>`, `GET /api/project/<slug>/queue`, `GET /api/project/<slug>/characters`, `GET /api/models`
 - `GET /api/takes/<slug>`, `GET /api/checkpoints/<slug>`, `GET /api/vault/stats/<slug>`
 - `GET /api/render/status`, `GET /api/render/events` (SSE), `GET /api/fal/status`, `GET /api/minimax/status`
-- `POST /api/projects/new`, `POST /api/project/<slug>` (save config)
-- `POST /api/render/start`, `POST /api/render/stop`, `POST /api/render/engines` (`enabled_engines`, `max_parallel`), `POST /api/render/anchors`, `POST /api/render/stitch`
+- `POST /api/projects/new`, `PUT /api/project/<slug>` (save config JSON + refresh queue/wake worker)
+- `POST /api/render/start` (`args`: `[]` | `["S13"]` | `["--anchors-only", "A28", ...]` | `["stitch"]`), `POST /api/render/stop`, `POST /api/render/engines` (`enabled_engines`, `max_parallel`), `POST /api/stitch`
+- `POST /api/anchors/takes` (and `/api/anchors/take-use`, `take-delete`, `take-to-anchor`), `POST /api/scene/split`, `POST /api/scene/delete`, `POST /api/scene/duplicate`, `POST /api/scene/lock`
 - `POST /api/queue/move`, `POST /api/queue/reorder`, `POST /api/queue/remove`, `POST /api/queue/enqueue`, `POST /api/queue/enqueue_all`, `POST /api/queue/clear`, `POST /api/queue/set_engine`
-- `POST /api/takes/activate`, `POST /api/takes/delete`, `POST /api/checkpoints/create`, `POST /api/checkpoints/rollback`, `POST /api/scene/repair_lipsync`, `POST /api/scene/upscale`
+- `POST /api/takes/activate`, `POST /api/takes/delete`, `POST /api/takes/import`, `POST /api/checkpoints/create`, `POST /api/checkpoints/rollback`, `POST /api/takes/repair_lipsync`, `POST /api/takes/upscale`

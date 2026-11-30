@@ -13,12 +13,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .project_paths import (
-    find_wgp_venv_python,
-    is_valid_wgp_root,
-    repair_stale_local_config as _repair_stale_local_config,
-    resolve_wgp_root_with_fallback,
-)
+from .perf_cache import cached_file_sha256, calibration_cache_get, calibration_cache_set
+from .project_paths import find_wgp_venv_python, infer_project_dir_from_path, is_valid_wgp_root, relativize_project_path, relativize_task_paths, repair_stale_local_config as _repair_stale_local_config, resolve_wgp_root_with_fallback
 
 WORKSPACE_ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -28,9 +24,7 @@ def _sha256(obj) -> str:
 
 
 def _file_sha256(path: Path) -> str:
-    if not path.exists():
-        return "missing"
-    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    return cached_file_sha256(path)
 
 
 # Task keys that are NOT render settings (tracked elsewhere: prompt/seed in the task hash,
@@ -38,15 +32,21 @@ def _file_sha256(path: Path) -> str:
 # Everything else in a video task is a render setting (resolution, model, steps, solver, flow_shift, custom_settings, ...).
 _NON_SETTING_TASK_KEYS = {
     "prompt", "seed", "output_filename", "image_start", "image_end", "audio_guide", "video_guide", "video_mask",
-    "video_length", "render_start", "render_end",
+    "video_source", "video_length", "render_start", "render_end",
 }
 # Keys compared against the settings JSON that Wan2GP embeds in each rendered MP4
 # (used for clips rendered before render-settings tracking existed).
 _EMBEDDED_CHECK_KEYS = ("model_type", "resolution", "force_fps", "sample_solver", "guidance_phases", "flow_shift", "spatial_upsampling", "config")
 
 
-def render_settings_of(task: dict) -> dict:
-    return {k: v for k, v in task.items() if k not in _NON_SETTING_TASK_KEYS and not str(k).startswith("_")}
+def render_settings_of(task: dict, base_dir: Path | str | None = None) -> dict:
+    raw = {k: v for k, v in task.items() if k not in _NON_SETTING_TASK_KEYS and not str(k).startswith("_")}
+    if "image_refs" in raw and isinstance(raw["image_refs"], list):
+        eff_base = base_dir or infer_project_dir_from_path(
+            task.get("image_start") or task.get("audio_guide") or task.get("video_guide") or (raw["image_refs"][0] if raw["image_refs"] else None)
+        )
+        raw["image_refs"] = [relativize_project_path(r, base_dir=eff_base, workspace_root=WORKSPACE_ROOT) for r in raw["image_refs"] if r]
+    return raw
 
 
 def _norm_setting(v) -> str:
@@ -343,10 +343,14 @@ def resolve_ffmpeg_path(project_dir: Path, configured_val: str, wgp_root: Path |
 
 def settings_change_reason(ffmpeg: Path, settings_store: dict, out_name: str, task: dict, out_mp4: Path, file_exists: bool) -> str | None:
     """Returns a human-readable reason if the clip's render settings differ from the last render, else None."""
-    cur = render_settings_of(task)
+    eff_base = infer_project_dir_from_path(out_mp4)
+    cur = render_settings_of(task, base_dir=eff_base)
     prev = settings_store.get(out_name)
     if prev is not None:
-        prev_clean = {k: v for k, v in prev.items() if k not in _NON_SETTING_TASK_KEYS and not str(k).startswith("_")}
+        prev_clean = relativize_task_paths(
+            {k: v for k, v in prev.items() if k not in _NON_SETTING_TASK_KEYS and not str(k).startswith("_")},
+            base_dir=eff_base, workspace_root=WORKSPACE_ROOT,
+        )
         diffs = [k for k in sorted(set(prev_clean) | set(cur)) if prev_clean.get(k) != cur.get(k)]
         prev = prev_clean
     elif file_exists:
@@ -546,8 +550,9 @@ def compute_calibration_factor(
     if not proj_dir:
         return 1.0
     manifest_path = Path(proj_dir) / "work" / "takes_manifest.json"
-    if not manifest_path.is_file():
-        return 1.0
+    if not manifest_path.is_file(): return 1.0
+    ck = (resolution or "", str(backend or "local").strip().lower(), str(model_id or ""))
+    if (hit := calibration_cache_get(manifest_path, ck)) is not None: return hit
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
         tgt_bk = str(backend or "local").strip().lower()
@@ -599,11 +604,14 @@ def compute_calibration_factor(
         ratios.sort()
         mid = len(ratios) // 2
         med = ratios[mid] if len(ratios) % 2 == 1 else 0.5 * (ratios[mid - 1] + ratios[mid])
-        return round(max(0.4, min(4.0, med)), 3)
+        return calibration_cache_set(manifest_path, ck, round(max(0.4, min(4.0, med)), 3))
     except Exception: return 1.0
 
 def estimate_scene_render_time(sc: dict, ctx=None, resolution: str = "1344x768", calibration_alpha: float = 1.0, backend: str = "local") -> dict:
     """Computes total estimated render time across all passes of a scene, accounting for padding handles, ROI, and quantums."""
+    if isinstance(sc.get("chunks"), list) and len(sc["chunks"]) >= 2 and backend == "local":
+        from .seamless_chain import estimate_chunked_scene_render_time
+        return estimate_chunked_scene_render_time(sc, ctx=ctx, resolution=resolution, calibration_alpha=calibration_alpha, backend=backend)
     from .context import resolve_scene_padding
     start_s, end_s = float(sc.get("start", 0.0) or 0.0), float(sc.get("end", 0.0) or 0.0)
     head_pad, tail_pad = ctx.get_scene_render_padding(sc) if (ctx is not None and hasattr(ctx, "get_scene_render_padding")) else resolve_scene_padding(sc)
@@ -716,8 +724,8 @@ def attach_queue_time_estimates(
             eff_est_sec = estimate_cloud_pass_render_time(dur_s, resolution=res_str, auto_chunks=int(itm.get("auto_chunks") or 1), calibration_alpha=alpha)
             itm["estimated_seconds"], itm["estimated_str"] = eff_est_sec, format_duration_estimate(eff_est_sec)
         else:
-            eff_est_sec = p_est["estimated_seconds"]
-            itm["estimated_seconds"], itm["estimated_str"] = eff_est_sec, p_est["estimated_str"]
+            eff_est_sec, itm["estimated_seconds"], itm["estimated_str"] = p_est["estimated_seconds"], p_est["estimated_seconds"], p_est["estimated_str"]
+        if p_est.get("chunk_estimates"): itm["chunk_estimates"], itm["chunk_count"] = p_est["chunk_estimates"], p_est.get("chunk_count") or len(p_est["chunk_estimates"])
         itm["is_split_window"], itm["regime"], itm["next_quantum_max_sec"], itm["calibration_alpha"] = p_est["is_split_window"], p_est["regime"], p_est["next_quantum_max_sec"], alpha
         if not is_cloud: itm["effective_resolution"] = eff_res
         if not itm.get("window_count"): itm["window_count"] = p_est["window_count"]
@@ -732,17 +740,17 @@ def attach_queue_time_estimates(
                     if not started: started = float(eng_src.get("started_at") or 0.0)
                     pct = float(eng_src["pct"] if eng_src.get("pct") is not None else (itm.get("pct") or 0.0))
                     step = int(eng_src["step"] if eng_src.get("step") is not None else (itm.get("step") or 0))
-                    if str(eng_src.get("state") or "") == "completed" or pct >= 99.5: rem_sec = 0.0
-                    elif started > 0 and 0.0 < (now_ts - started) < 43200.0 and step >= 1 and 5.0 <= pct < 99.5:
-                        elapsed_live, p_frac = max(1.0, now_ts - started), max(0.05, min(0.99, pct / 100.0))
-                        w = p_frac ** 1.2
-                        rem_sec = max(5.0, round(((1.0 - w) * eff_est_sec + w * (elapsed_live / p_frac)) - elapsed_live, 1))
-                    elif started > 0 and 0.0 <= (now_ts - started) < 43200.0:
-                        rem_sec = max(5.0, round(eff_est_sec - max(0.0, now_ts - started), 1))
-            elif started > 0 and 0.0 <= (now_ts - started) < 43200.0:
-                rem_sec = max(5.0, round(eff_est_sec - max(0.0, now_ts - started), 1))
-            itm["estimated_remaining_seconds"], itm["estimated_remaining_str"] = rem_sec, format_duration_estimate(rem_sec)
-            pending_total_sec += rem_sec
+                    elapsed_live = max(0.0, now_ts - started) if (started > 0 and 0.0 <= (now_ts - started) < 43200.0) else -1.0
+                    from .seamless_chain import compute_chunked_remaining_seconds as _ch_rem
+                    c_rem = _ch_rem(itm, eng_src, eff_est_sec, max(0.0, elapsed_live), pct, step) if (elapsed_live >= 0.0 and itm.get("regime") == "chunked") else None
+                    if c_rem is not None: rem_sec = c_rem
+                    elif str(eng_src.get("state") or "") == "completed" or pct >= 99.5: rem_sec = 0.0
+                    elif elapsed_live > 0.0 and step >= 1 and 5.0 <= pct < 99.5:
+                        p_frac = max(0.05, min(0.99, pct / 100.0)); w = p_frac ** 1.2
+                        rem_sec = max(5.0, round(((1.0 - w) * eff_est_sec + w * (max(1.0, elapsed_live) / p_frac)) - max(1.0, elapsed_live), 1))
+                    elif elapsed_live >= 0.0: rem_sec = max(5.0, round(eff_est_sec - elapsed_live, 1))
+            elif started > 0 and 0.0 <= (now_ts - started) < 43200.0: rem_sec = max(5.0, round(eff_est_sec - max(0.0, now_ts - started), 1))
+            itm["estimated_remaining_seconds"], itm["estimated_remaining_str"] = rem_sec, format_duration_estimate(rem_sec); pending_total_sec += rem_sec
         else:
             itm.pop("estimated_remaining_seconds", None); itm.pop("estimated_remaining_str", None)
             if itm.get("status") == "queued": pending_total_sec += eff_est_sec

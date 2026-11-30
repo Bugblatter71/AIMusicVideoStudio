@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .context import ProjectContext, resolve_scene_padding
 from .duet_roi import apply_pass2_guide_and_roi, finalize_local_roi_pass2_output
+from .project_paths import relativize_task_paths
 from .media_utils import (
     _file_sha256,
     _sha256,
@@ -186,6 +187,10 @@ def run_stage2_scenes(
             prompt_for_task = resolve_marker_prompt(raw_prompt, target_render_start, ctx.markers, fps=ctx.model_fps(vrspec))
             scene_seed = int(sc.get("seed") if sc.get("seed") is not None else (sc.get("seed_m") or 1000))
 
+            from .seamless_chain import prepare_inter_scene_task_args
+            c_vsrc, c_ov, frames, wav_path, c_meta = prepare_inter_scene_task_args(
+                ctx, sc, vrspec, target_render_start, frames, stem_key, mode, wav_path
+            )
             t_dict = ctx.make_video_task(
                 output_filename=out_name,
                 prompt=prompt_for_task,
@@ -198,9 +203,15 @@ def run_stage2_scenes(
                 image_end=anchor_end_path,
                 sc=sc,
                 pass_num=None,
+                video_source=c_vsrc,
+                overlap_frames=(c_ov or None),
             )
             t_dict["render_start"] = target_render_start
             t_dict["render_end"] = target_render_end
+            if sc.get("chunks"):
+                t_dict["_chunks"] = sc["chunks"]
+            if c_meta:
+                t_dict["_chain_meta"] = c_meta
 
             valid_hashes = project_task_hashes.get(out_name, ("",))
             t_hash = valid_hashes[0]
@@ -211,7 +222,7 @@ def run_stage2_scenes(
 
             if sync_only and file_exists:
                 task_hashes[out_name] = t_hash
-                settings_store[out_name] = render_settings_of(t_dict)
+                settings_store[out_name] = render_settings_of(t_dict, base_dir=ctx.project_dir)
                 needs_render, reason = False, "SYNCED"
             elif stitch_only:
                 needs_render, reason = False, "STITCH-ONLY"
@@ -259,7 +270,7 @@ def run_stage2_scenes(
 
                 if not needs_render:
                     task_hashes[out_name] = t_hash
-                    settings_store[out_name] = render_settings_of(t_dict)
+                    settings_store[out_name] = render_settings_of(t_dict, base_dir=ctx.project_dir)
 
             all_tasks.append((t_dict, t_hash, reason, needs_render))
             scene_meta.append({
@@ -392,8 +403,8 @@ def run_stage2_scenes(
             if sync_only and ex_p1 and ex_p2:
                 task_hashes[out_p1] = h_p1
                 task_hashes[out_p2] = h_p2
-                settings_store[out_p1] = render_settings_of(t_p1)
-                settings_store[out_p2] = render_settings_of(t_p2)
+                settings_store[out_p1] = render_settings_of(t_p1, base_dir=ctx.project_dir)
+                settings_store[out_p2] = render_settings_of(t_p2, base_dir=ctx.project_dir)
                 nr_p1, r_p1 = False, "SYNCED"
                 nr_p2, r_p2 = False, "SYNCED"
             elif stitch_only:
@@ -474,10 +485,10 @@ def run_stage2_scenes(
 
                 if not nr_p1:
                     task_hashes[out_p1] = h_p1
-                    settings_store[out_p1] = render_settings_of(t_p1)
+                    settings_store[out_p1] = render_settings_of(t_p1, base_dir=ctx.project_dir)
                 if not nr_p2:
                     task_hashes[out_p2] = h_p2
-                    settings_store[out_p2] = render_settings_of(t_p2)
+                    settings_store[out_p2] = render_settings_of(t_p2, base_dir=ctx.project_dir)
 
             all_tasks.append((t_p1, h_p1, r_p1, nr_p1))
             all_tasks.append((t_p2, h_p2, r_p2, nr_p2))
@@ -489,7 +500,10 @@ def run_stage2_scenes(
 
     if not (has_scene_filter and no_queue_sync):
         ctx.save_state_hashes(state)
-        (ctx.jobs_dir / "v3_manifest.json").write_text(json.dumps([t[0] for t in all_tasks], indent=2), encoding="utf-8")
+        (ctx.jobs_dir / "v3_manifest.json").write_text(
+            json.dumps([relativize_task_paths(t[0], base_dir=ctx.project_dir) for t in all_tasks], indent=2),
+            encoding="utf-8",
+        )
         (ctx.jobs_dir / "v3_timeline.json").write_text(json.dumps(scene_meta, indent=2), encoding="utf-8")
 
     queue_summary = []
@@ -588,6 +602,19 @@ def run_stage2_scenes(
         sid = out_name.split("_")[0]
         sc_obj = next((s for s in ctx.scenes if s.get("id") == sid), {"id": sid})
         pass_num = 1 if "_Pass1" in out_name else (2 if "_Pass2" in out_name else None)
+        if pass_num is None and sc_obj.get("continue_from") and not t.get("_chunks"):
+            from .seamless_chain import refresh_runtime_inter_scene_task
+            refresh_runtime_inter_scene_task(ctx, sc_obj, t)
+
+        if t.get("_chunks") and pass_num is None:
+            from .seamless_chain import run_chunks_queue_step
+            was_act = run_chunks_queue_step(
+                ctx, lazy_session, sc_obj, out_name, out_mp4, t, t_hash, state, idx, len(all_tasks), reason,
+                queue_summary, _sync_queue, dummy_render=dummy_render,
+            )
+            if not (has_scene_filter or no_stitch) and (was_act or not ctx.master_output.is_file()):
+                assemble_progressive_master(ctx, scene_meta, log_prefix="      ", progressive=True)
+            continue
 
         if dummy_render:
             t0 = time.time()
@@ -691,20 +718,10 @@ def run_stage2_scenes(
             elapsed = round(time.time() - t0, 1)
             done_ts = round(time.time(), 3)
             print(f"      -> [DUMMY] Generated mock {out_mp4.name} in {elapsed:.1f}s", flush=True)
-            task_hashes[out_name] = t_hash
-            settings_store[out_name] = render_settings_of(t)
-            scene_renders = state.setdefault("scene_renders", {})
-            scene_renders[out_name] = {
-                "render_start": t.get("render_start", 0.0), "render_end": t.get("render_end", 0.0),
-                "frames": t.get("video_length", 0), "elapsed": elapsed, "completed_at": done_ts,
-            }
-            used_aids = set()
-            for img_k in ("image_start", "image_end"):
-                img_p = t.get(img_k)
-                if img_p and Path(img_p).exists():
-                    aid_k = extract_anchor_id(Path(img_p).name)
-                    if aid_k.startswith("A") and aid_k[1:].isdigit():
-                        state.setdefault("anchor_file_hashes", {})[aid_k] = _file_sha256(Path(img_p)); used_aids.add(aid_k)
+            from .seamless_chain import postprocess_rendered_scene_chain, record_scene_render_state
+            if pass_num is None:
+                postprocess_rendered_scene_chain(ctx, sc_obj, out_name, out_mp4, ctx.resolve_video_renderer(sc_obj)[1], t.get("_chain_meta"), t_dict=t)
+            used_aids = record_scene_render_state(ctx, state, t, out_name, t_hash, elapsed, done_ts)
             if pass_num == 2 and sid in fresh_p1_guides:
                 t["parent_p1_task_hash"] = fresh_p1_guides[sid][1]
             ctx.save_state_hashes(state, updated_keys={out_name}, updated_anchor_ids=used_aids)
@@ -795,20 +812,10 @@ def run_stage2_scenes(
         elapsed = round(time.time() - t0, 1)
         done_ts = round(time.time(), 3)
         print(f"      -> Completed {out_mp4.name} in {elapsed:.1f}s", flush=True)
-        task_hashes[out_name] = t_hash
-        settings_store[out_name] = render_settings_of(t)
-        scene_renders = state.setdefault("scene_renders", {})
-        scene_renders[out_name] = {
-            "render_start": t.get("render_start", 0.0), "render_end": t.get("render_end", 0.0),
-            "frames": t.get("video_length", 0), "elapsed": elapsed, "completed_at": done_ts,
-        }
-        used_aids = set()
-        for img_k in ("image_start", "image_end"):
-            img_p = t.get(img_k)
-            if img_p and Path(img_p).exists():
-                aid_k = extract_anchor_id(Path(img_p).name)
-                if aid_k.startswith("A") and aid_k[1:].isdigit():
-                    state.setdefault("anchor_file_hashes", {})[aid_k] = _file_sha256(Path(img_p)); used_aids.add(aid_k)
+        from .seamless_chain import postprocess_rendered_scene_chain, record_scene_render_state
+        if pass_num is None:
+            postprocess_rendered_scene_chain(ctx, sc_obj, out_name, out_mp4, ctx.resolve_video_renderer(sc_obj)[1], t.get("_chain_meta"), t_dict=t)
+        used_aids = record_scene_render_state(ctx, state, t, out_name, t_hash, elapsed, done_ts)
         ctx.save_state_hashes(state, updated_keys={out_name}, updated_anchor_ids=used_aids)
         tk_entry = after_scene_render(ctx, sc_obj, pass_num, out_name, out_mp4, t_hash, t, elapsed, state, created_at=done_ts)
         if pass_num == 1 and tk_entry and tk_entry.get("vault_rel_mp4"):

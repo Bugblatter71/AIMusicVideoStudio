@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import subprocess
 from pathlib import Path
 
 from .media_utils import _file_sha256, resolve_ffmpeg_path, resolve_path
+from .project_paths import infer_project_dir_from_path, relativize_project_path
 from .prompts import adapt_video_prompt, expand_variables, find_ref_tags, strip_dangling_ref_tags
 
 
@@ -197,6 +199,9 @@ def _cell_boxes(cols: int, rows: int, width: int, height: int, sep: int) -> tupl
     return boxes, v_lines, h_lines
 
 
+from .ltx_chroma import clean_chroma_backdrop_ref as _clean_chroma_backdrop_ref
+
+
 def _compose_with_pillow(refs: list[Path], out_path: Path, boxes, v_lines, h_lines, width: int, height: int, sep: int) -> None:
     from PIL import Image, ImageDraw, ImageOps
 
@@ -259,11 +264,24 @@ def compose_ingredients_sheet(
         return refs[0]
 
     items = list(refs[:6])
-    sig_parts = [f"{p.resolve()}:{_file_sha256(p)}" for p in items]
-    sig = hashlib.sha256(("|".join(sig_parts) + f"|sep={sep_px}").encode("utf-8")).hexdigest()[:16]
     cache_dir = Path(cache_dir)
+    proj_base = infer_project_dir_from_path(cache_dir)
+
+    def _ref_sig_key(p: Path) -> str:
+        if proj_base is not None:
+            return relativize_project_path(p, base_dir=proj_base)
+        try:
+            return Path(os.path.relpath(p.resolve(), cache_dir.resolve())).as_posix()
+        except (OSError, ValueError):
+            return p.name
+
+    sig_parts = [f"{_ref_sig_key(p)}:{_file_sha256(p)}" for p in items]
+    sig = hashlib.sha256(("|".join(sig_parts) + f"|sep={sep_px}|bgclean=1").encode("utf-8")).hexdigest()[:16]
     cache_dir.mkdir(parents=True, exist_ok=True)
     out_path = cache_dir / f"sheet_{sig}.jpg"
+    if out_path.is_file():
+        return out_path
+    items = [_clean_chroma_backdrop_ref(p, cache_dir=cache_dir, ffmpeg_bin=ffmpeg_bin) for p in items]
     if out_path.is_file() and out_path.stat().st_size > 200:
         return out_path
 
@@ -420,11 +438,12 @@ def prepare_ltx2_ingredients_task(
         task.pop("image_refs", None)
         return task
 
+    cache_dir = getattr(ctx, "jobs_dir", Path(".")) / "ingredients_cache"
+    ffmpeg_bin = getattr(ctx, "ffmpeg", None)
     if len(refs) == 1:
-        sheet = refs[0]
+        sheet = _clean_chroma_backdrop_ref(refs[0], cache_dir=cache_dir, ffmpeg_bin=ffmpeg_bin)
     else:
-        cache_dir = getattr(ctx, "jobs_dir", Path(".")) / "ingredients_cache"
-        sheet = compose_ingredients_sheet(refs, cache_dir=cache_dir, ffmpeg_bin=getattr(ctx, "ffmpeg", None))
+        sheet = compose_ingredients_sheet(refs, cache_dir=cache_dir, ffmpeg_bin=ffmpeg_bin)
 
     task["image_refs"] = [str(sheet)]
     task["video_prompt_type"] = "I"

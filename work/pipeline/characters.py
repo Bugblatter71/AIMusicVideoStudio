@@ -490,26 +490,35 @@ def compile_character_prompt(
         pics = entity_pics.get(key, [])
         pics_str = " and ".join(f"<Picture {p}>" for p in sorted(pics)) if pics else "<Picture 1>"
 
-        if entry.get("kind") == "character":
+        kind_low = str(entry.get("kind") or "character").strip().lower()
+        label = entry["description"] or entry["physical_traits"] or entry["name"]
+        if kind_low == "character":
             subj_defs.append(
-                f"<Subject {s_idx}> is {entry['physical_traits']} from {pics_str}, preserving facial identity, skin tone, eyes, and hair."
+                f"<Subject {s_idx}> is {entry['physical_traits'] or label} from {pics_str}, preserving facial identity, skin tone, eyes, and hair."
             )
             retention_lines.append(
                 f"<Subject {s_idx}> (appears in [Shot 1]): attribute_transfer - facial features and hair follow {pics_str}; lighting and scene integration follow <Picture 1>."
             )
-        else:
+        elif kind_low == "ensemble":
             subj_defs.append(
-                f"<Subject {s_idx}> is {entry['description']} from {pics_str}, preserving instrument details, attire, and group staging."
+                f"<Subject {s_idx}> is {label} from {pics_str}, preserving instrument details, attire, and group staging."
             )
             retention_lines.append(
                 f"<Subject {s_idx}> (appears in [Shot 1]): subject_appearance_reference - visual appearance and instruments follow {pics_str}."
+            )
+        else:
+            subj_defs.append(
+                f"<Subject {s_idx}> is {label} from {pics_str}, preserving architectural and object geometry, materials, and visual details."
+            )
+            retention_lines.append(
+                f"<Subject {s_idx}> (appears in [Shot 1]): subject_appearance_reference - visual structure, materials, and silhouette follow {pics_str}."
             )
 
     has_camera_motion = bool(CAMERA_MOTION_REGEX.search(desc_text)) or len(matched) > 2
     if has_camera_motion:
         pic1_retention = (
             "<Picture 1> (anchors [Shot 1] at 0.00s): environment_and_style_reference - "
-            "preserves soundstage lighting, color palette, and starting composition while camera moves dynamically."
+            "preserves scene lighting, color palette, and starting composition while camera moves dynamically."
         )
     else:
         pic1_retention = (

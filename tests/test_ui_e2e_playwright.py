@@ -237,7 +237,7 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
             except Exception:
                 pass
 
-    def _start_studio_session(self, slug: str = "e2e_proj", dev: bool = False):
+    def _start_studio_session(self, slug: str = "e2e_proj", dev: bool = False, dismiss_welcome: bool = True):
         tmp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         tmp_root = Path(tmp_dir.name)
         projects_dir = tmp_root / "projects"
@@ -274,6 +274,8 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
 
         ctx = self._browser.new_context(viewport={"width": 1440, "height": 900})
         page = ctx.new_page()
+        if dismiss_welcome:
+            page.add_init_script("localStorage.setItem('mvg_welcome_dont_ask_v1', '1');")
         page_errors: list[str] = []
         page.on("pageerror", lambda err: page_errors.append(str(err)))
 
@@ -371,16 +373,19 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
         page.mouse.click(s01_x, box["y"] + 105)
         page.wait_for_function("() => document.getElementById('inspectorSceneId')?.textContent?.includes('S01')", timeout=5000)
 
-        # Edit prompt and test Undo / Redo buttons
+        # Switch to Prompt tab, edit prompt, then Render Settings tab for seed, and test Undo / Redo
+        page.locator('.insp-tab-btn[data-insp-tab="prompt"]').click()
         orig_prompt = page.locator("#scenePrompt").input_value()
         edited_prompt = "Close-up of @male singing powerfully on stage"
         page.locator("#scenePrompt").fill(edited_prompt)
+        page.locator('.insp-tab-btn[data-insp-tab="render"]').click()
         page.locator("#sceneSeed").fill("7777")
         page.locator("#sceneSeed").dispatch_event("change")
 
         page.locator("#btnUndo").click()
         page.wait_for_function("() => document.getElementById('scenePrompt').value !== ''", timeout=3000)
         page.locator("#btnRedo").click()
+        page.locator('.insp-tab-btn[data-insp-tab="prompt"]').click()
         page.locator("#scenePrompt").fill(edited_prompt)
 
         # Save changes & verify persisted in backend JSON
@@ -403,6 +408,7 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
         page.reload(wait_until="domcontentloaded")
         page.wait_for_function("() => window.state?.projectData?.scenes?.length >= 2", timeout=15000)
         self._click_scene_on_canvas(page, time_s=1.0, expected_id="S01")
+        page.locator('.insp-tab-btn[data-insp-tab="prompt"]').click()
         self.assertEqual(page.locator("#scenePrompt").input_value(), edited_prompt)
 
         # Click + New Project -> create isolated new project via prompt
@@ -470,8 +476,9 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
         page.locator("#markerModal").wait_for(state="hidden", timeout=5000)
         page.wait_for_function("() => (window.state.projectData.markers || []).some(m => m.name === 'Chorus Hit')", timeout=5000)
 
-        # Select S01 on timeline canvas so Inspector opens
+        # Select S01 on timeline canvas so Inspector opens, then switch to Prompt tab
         self._click_scene_on_canvas(page, time_s=1.0, expected_id="S01")
+        page.locator('.insp-tab-btn[data-insp-tab="prompt"]').click()
 
         # Switch Prompt Mode -> Modular Components and edit Camera field
         page.locator("#btnPromptModeComponents").click()
@@ -479,8 +486,7 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
         page.locator("#compCamera").fill("Slow dolly tracking left to right")
         page.locator("#compCamera").dispatch_event("input")
 
-        # Expand Negative Prompts collapsible section, select override mode and fill prompt
-        page.locator('[data-insp-header="negatives"]').click()
+        # Configure Negative Prompt override directly inside Prompt tab
         page.locator("#sceneNegativeMode").wait_for(state="visible", timeout=3000)
         page.locator("#sceneNegativeMode").select_option("override")
         page.locator("#sceneNegativePrompt").fill("static frame, text overlay")
@@ -529,6 +535,7 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
         # Modify S01 prompt inline in Inspector, then Revert to Rendered
         page.locator('.tab-btn[data-tab="timeline"]').click()
         self._click_scene_on_canvas(page, time_s=1.0, expected_id="S01")
+        page.locator('.insp-tab-btn[data-insp-tab="prompt"]').click()
         page.locator("#scenePrompt").wait_for(state="visible", timeout=5000)
         orig_prompt = page.locator("#scenePrompt").input_value()
         page.locator("#scenePrompt").fill("Altered prompt needing revert")
@@ -567,6 +574,7 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
         page.reload(wait_until="domcontentloaded")
         page.wait_for_function("() => window.state?.projectData?.scenes?.length >= 2", timeout=15000)
         self._click_scene_on_canvas(page, time_s=1.0, expected_id="S01")
+        page.locator('.insp-tab-btn[data-insp-tab="takes"]').click()
         page.wait_for_function("() => document.querySelectorAll('#sceneTakesList .take-list-row').length === 2", timeout=15000)
 
         # Verify Take 1 stayed active ("★ ACTIVE") after Take 2 rendered; click Preview -> Restore Take 2, then Restore Take 1
@@ -577,6 +585,7 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
         page.locator("#btnRestoreTake").wait_for(state="visible", timeout=5000)
         page.locator("#btnRestoreTake").click()
         page.wait_for_function("() => document.getElementById('sceneSeed').value === '2222'", timeout=8000)
+        page.wait_for_function("() => (document.querySelectorAll('#sceneTakesList .take-list-row')[0]?.innerText || '').includes('ACTIVE')", timeout=8000)
 
         rows.nth(1).locator(".btn-take-preview").click()
         page.locator("#btnRestoreTake").wait_for(state="visible", timeout=5000)
@@ -596,6 +605,7 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
         page.locator("#checkpointsList .checkpoint-item").first.wait_for(state="visible", timeout=8000)
         page.locator("#btnCloseCheckpointsModal").click()
 
+        page.locator('.insp-tab-btn[data-insp-tab="prompt"]').click()
         before_edit = page.locator("#scenePrompt").input_value()
         page.locator("#scenePrompt").fill("Experimental post-checkpoint prompt")
         page.locator("#btnSaveProject").click()
@@ -606,6 +616,7 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
         page.locator("#checkpointsList .checkpoint-item button:has-text('Rollback')").first.click()
         page.locator("#checkpointsModal").wait_for(state="hidden", timeout=8000)
         self._click_scene_on_canvas(page, time_s=1.0, expected_id="S01")
+        page.locator('.insp-tab-btn[data-insp-tab="prompt"]').click()
         page.wait_for_function(
             "expected => document.getElementById('scenePrompt').value === expected",
             arg=before_edit,
@@ -798,6 +809,7 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
         self.assertIn("P1 Model", scenes_two_pass["lbls"])
         self.assertIn("P2 Model", scenes_two_pass["lbls"])
         page.locator('.tab-btn[data-tab="timeline"]').click()
+        page.locator('.insp-tab-btn[data-insp-tab="takes"]').click()
 
         # Import external clip via #clipImportFileInput -> becomes Active Take in Vault
         ext_mp4 = env["tmp_root"] / "external_veo_flow_clip.mp4"
@@ -842,9 +854,9 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
         page.locator("#btnClearMasterLoop").click()
         page.locator("#masterLoopBadge").wait_for(state="hidden", timeout=3000)
 
-        # Back to Timeline -> expand 1x Refiner & Look Filters collapsible section
+        # Back to Timeline -> configure 1x Refiner & Look Filters inside Render Settings tab
         page.locator('.tab-btn[data-tab="timeline"]').click()
-        page.locator('[data-insp-header="filters"]').click()
+        page.locator('.insp-tab-btn[data-insp-tab="render"]').click()
         page.locator("#sceneFilterAiRefiner").wait_for(state="visible", timeout=5000)
         page.locator("#sceneFilterAiRefiner").select_option("h3facerefine")
         page.locator("#sceneFilterFilmGrain").fill("0.15")
@@ -953,7 +965,7 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
                   return r && r.parentElement?.id === 'duetPassEngineHost' && r.getBoundingClientRect().height < 140 && cardsSeparate && modelsVis;
                 }""")
                 self.assertTrue(host_ok, "duetPassEngineRow must mount side-by-side Pass cards with model selectors (<140px tall) inside #duetPassEngineHost")
-                # Even with Prompts accordion collapsed, Split Boundary X stays visible in Row 2 & >=75px wide
+                # Verify Split Boundary X stays visible in Row 2 & >=75px wide in Render Settings
                 split_info = page.evaluate("""() => {
                   const sx = document.getElementById('sceneSplitX');
                   const r = sx.getBoundingClientRect();
@@ -1051,6 +1063,7 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
 
         # Edit S01 prompt & save so S01 becomes re-queued into Pending
         self._click_scene_on_canvas(page, time_s=1.0, expected_id="S01")
+        page.locator('.insp-tab-btn[data-insp-tab="prompt"]').click()
         page.locator("#scenePrompt").fill("Updated S01 prompt to force re-queue")
         page.locator("#btnSaveProject").click()
         page.wait_for_function("() => !window.state.isDirty", timeout=8000)
@@ -1160,6 +1173,7 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
             timeout=8000,
         )
         page.wait_for_function("() => document.getElementById('takesCountBadge')?.textContent === '2 takes'", timeout=8000)
+        page.locator('.insp-tab-btn[data-insp-tab="takes"]').click()
         times = page.evaluate("() => window.state.projectData.scenes.map(s => [s.id, s.start, s.end])")
         self.assertEqual(times, [["S01", 0.0, 1.5], ["S01a", 1.5, 3.0], ["S02", 3.0, 6.0]])
         self.assertEqual(page.locator("#sceneTakeSelect option").count(), 2)
@@ -1337,8 +1351,10 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
             timeout=5000,
         )
         page.evaluate("() => window.selectScene(1)")
+        page.locator('.insp-tab-btn[data-insp-tab="takes"]').click()
         page.wait_for_function("() => (document.getElementById('clipStatusBadge')?.textContent || '') === 'Missing'", timeout=5000)
         self.assertFalse(page.locator("#sceneTakesTray").is_visible())
+        self.assertTrue(page.locator("#takesEmptyStateCard").is_visible())
 
         page.locator("#btnSaveProject").click()
         page.wait_for_function("() => !window.state.isDirty", timeout=8000)
@@ -1353,8 +1369,10 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
         page.reload(wait_until="domcontentloaded")
         page.wait_for_function("() => window.state?.projectData?.scenes?.length === 2", timeout=15000)
         page.evaluate("() => window.selectScene(1)")
+        page.locator('.insp-tab-btn[data-insp-tab="takes"]').click()
         page.wait_for_function("() => (document.getElementById('clipStatusBadge')?.textContent || '') === 'Missing'", timeout=5000)
         self.assertFalse(page.locator("#sceneTakesTray").is_visible())
+        self.assertTrue(page.locator("#takesEmptyStateCard").is_visible())
         self.assertEqual(env["page_errors"], [])
 
     def test_17_uj17_anchor_gallery_multi_select_batch_delete(self):
@@ -1372,7 +1390,7 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
         a01_card.locator("[data-afield='gen_count']").fill("3")
         a01_card.locator("button[data-action='generate-anchor']").click()
         page.wait_for_function(
-            "() => !window.state?.isEngineRunning && (window.state?.anchorTakes?.A01?.takes?.length || 0) >= 3",
+            "() => !window.state?.isEngineRunning && !(window.state?.renderQueue || []).some(t => t.stage === 'anchor' && (t.status === 'queued' || t.status === 'rendering')) && (window.state?.anchorTakes?.A01?.takes?.length || 0) >= 3",
             timeout=30000,
         )
 
@@ -1585,6 +1603,9 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
         self.assertEqual(page.locator("#sceneBackend").input_value(), "local")
         self.assertTrue(page.locator("#sceneBackend").is_disabled())
         self.assertIn("BG Slot 1", page.locator("#anchorMsrBgHint").text_content() or "")
+        page.locator("#inspMsrRenderHint").wait_for(state="visible", timeout=3000)
+        page.locator("#btnJumpToPromptRefs").click()
+        page.locator("#sceneDirectRefsHost").wait_for(state="visible", timeout=3000)
         self.assertIn("LTX-2.5 MSR Mode", page.locator("#refTraySingle").text_content() or "")
         self.assertTrue(page.locator("#sceneDirectRefsHost .sc-msr-bg-chk").is_checked())
 
@@ -1599,6 +1620,7 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
 
         page.locator("#sceneDirectRefsHost .sc-msr-bg-chk").uncheck()
         self.assertFalse(page.evaluate("() => window.state.projectData.scenes[0].msr_use_start_as_bg"))
+        page.locator('.insp-tab-btn[data-insp-tab="render"]').click()
         self.assertIn("Ignored", page.locator("#anchorMsrBgHint").text_content() or "")
 
         # 4. Combo warnings for MSR Pass 2 & >10s duration
@@ -1613,6 +1635,7 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
 
         # 5. Switch S01 to #20 Ingredients and verify direct refs stay visible in Modular Components mode
         page.locator("#sceneVideoRenderer").select_option("20")
+        page.locator('.insp-tab-btn[data-insp-tab="prompt"]').click()
         self.assertIn("Ingredients Reference Sheet", page.locator("#sceneDirectRefsHost .anchor-src-title").text_content() or "")
         self.assertIn("LTX-2.5 Ingredients Mode", page.locator("#refTraySingle").text_content() or "")
         page.locator("#btnPromptModeComponents").click()
@@ -1673,15 +1696,17 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
         page.locator("#characterDetailPane .chk-show-look-masks").check()
         self.assertTrue(page.locator("#characterDetailPane .look-editor-card.show-mask-overlay").is_visible())
 
-        # 4. Select S01 with @maya on #19 MSR -> shows Clean cutouts active auto-skip pill
+        # 4. Select S01 with @maya on #19 MSR -> shows Clean cutouts active auto-skip pill in Prompt tab
         page.locator('.tab-btn[data-tab="timeline"]').click()
+        page.evaluate("() => window.selectScene(0)")
+        page.locator('.insp-tab-btn[data-insp-tab="render"]').click()
         page.evaluate("""() => {
-          window.selectScene(0);
           const ta = document.getElementById('scenePrompt');
           ta.value = '@maya walks through corridor';
           ta.dispatchEvent(new Event('input', { bubbles: true }));
         }""")
         page.locator("#sceneVideoRenderer").select_option("19")
+        page.locator('.insp-tab-btn[data-insp-tab="prompt"]').click()
         self.assertIn("Clean cutouts active", page.locator("#sceneDirectRefsHost").text_content() or "")
         self.assertFalse(page.locator("#sceneDirectRefsHost .sc-msr-rmbg-chk").is_checked())
 
@@ -1763,6 +1788,405 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
         iso_res = page.evaluate("() => Array.from(document.querySelectorAll('#charMaskIsolateRes option')).map((o) => o.value)")
         self.assertIn("2720x1536", iso_res)
         page.locator("#btnCloseCharMaskModal").click()
+        self.assertEqual(env["page_errors"], [])
+
+    def test_18_onboarding_welcome_popup_and_contextual_help(self):
+        env = self._start_studio_session(dismiss_welcome=False)
+        page = env["page"]
+
+        # 1. Clean first visit pops up Welcome dialog automatically
+        page.locator("#welcomeModal").wait_for(state="visible", timeout=5000)
+
+        # Clicking No WITHOUT checking "Don't ask again" dismisses for now but re-appears on reload
+        page.locator("#btnWelcomeNo").click()
+        page.locator("#welcomeModal").wait_for(state="hidden", timeout=3000)
+        page.reload(wait_until="domcontentloaded")
+        page.locator("#welcomeModal").wait_for(state="visible", timeout=10000)
+
+        # 2. Ticking "Don't ask again" + clicking Yes suppresses future prompts & opens Workflow Guide
+        page.locator("#chkWelcomeDontAsk").check()
+        page.locator("#btnWelcomeYes").click()
+        page.locator("#welcomeModal").wait_for(state="hidden", timeout=3000)
+        page.locator("#helpCenterModal").wait_for(state="visible", timeout=3000)
+        self.assertIn("Basics & End-to-End Workflow", page.locator("#helpContentPane").inner_text())
+
+        # Deep-link button inside Workflow Guide jumps straight to Scene Anchors tab and closes Help
+        page.locator('#helpContentPane [data-help-jump="anchors"]').first.click()
+        page.locator("#helpCenterModal").wait_for(state="hidden", timeout=3000)
+        self.assertTrue(page.evaluate("() => document.getElementById('tab-anchors')?.classList.contains('active')"))
+
+        # Reload confirms "Don't ask again" stayed persisted
+        page.reload(wait_until="domcontentloaded")
+        page.wait_for_function("() => window.state?._projectLoadedSeq > 0", timeout=10000)
+        page.wait_for_timeout(800)
+        self.assertTrue(page.evaluate("() => !document.getElementById('welcomeModal') || document.getElementById('welcomeModal').style.display !== 'flex'"))
+
+        # 3. Main Help button + zero header button overlap at 1440x900
+        page.locator("#btnMainHelp").click()
+        page.locator("#helpCenterModal").wait_for(state="visible", timeout=3000)
+        page.keyboard.press("Escape")
+        page.locator("#helpCenterModal").wait_for(state="hidden", timeout=3000)
+
+        hdr_overlap = page.evaluate("""() => {
+          const h = document.getElementById('btnMainHelp')?.getBoundingClientRect();
+          const s = document.getElementById('btnSaveProject')?.getBoundingClientRect();
+          const nav = document.querySelector('.nav-tabs')?.getBoundingClientRect();
+          if (!h || !s || !nav) return 'missing';
+          if (h.width < 20 || h.right > window.innerWidth + 1) return 'clipped';
+          if (nav.right > s.left - 1 && Math.min(nav.bottom, s.bottom) > Math.max(nav.top, s.top)) return 'nav_overlap';
+          return null;
+        }""")
+        self.assertIsNone(hdr_overlap, f"Header overlap issue: {hdr_overlap}")
+
+        # 4. Contextual ? triggers across every workspace tab + sub-window modals
+        for tab_name, expected_heading in (
+            ("timeline", "Timeline & Waveform Bar"),
+            ("scenes", "Scenes Tab"),
+            ("characters", "Characters & Reference Library"),
+            ("anchors", "Scene Anchors Tab"),
+            ("settings", "Project & Models Tab"),
+            ("console", "Render Queue & Live Logs Tab"),
+            ("master", "Master Video Tab"),
+        ):
+            page.locator(f'.tab-btn[data-tab="{tab_name}"]').click()
+            trig = page.locator(f'[data-help-trigger="tab-{tab_name}"]').first
+            trig.wait_for(state="visible", timeout=4000)
+            trig.click()
+            page.locator("#helpCenterModal").wait_for(state="visible", timeout=3000)
+            self.assertIn(expected_heading, page.locator("#helpContentPane h2").inner_text())
+            page.keyboard.press("Escape")
+            page.locator("#helpCenterModal").wait_for(state="hidden", timeout=3000)
+
+        # Open Checkpoints Vault modal and click its ? help trigger; Escape closes ONLY Help, keeping Vault open
+        page.locator("#btnCheckpointsModal").click()
+        page.locator("#checkpointsModal").wait_for(state="visible", timeout=3000)
+        page.locator('[data-help-trigger="sub-checkpoints"]').click()
+        page.locator("#helpCenterModal").wait_for(state="visible", timeout=3000)
+        self.assertIn("Project Checkpoints", page.locator("#helpContentPane h2").inner_text())
+        page.keyboard.press("Escape")
+        page.locator("#helpCenterModal").wait_for(state="hidden", timeout=3000)
+        self.assertTrue(page.evaluate("() => document.getElementById('checkpointsModal')?.style.display === 'flex'"))
+        page.locator("#btnCloseCheckpointsModal").click()
+
+        # Verify Scene Anchors Gallery sub-window ? help renders annotated diagram, legend & click-to-zoom lightbox
+        page.locator('.tab-btn[data-tab="anchors"]').click()
+        page.locator('.anchor-card[data-aid="A01"] [data-aact="gallery"]').click()
+        page.locator("#anchorTakesGalleryModal").wait_for(state="visible", timeout=4000)
+        page.locator('[data-help-trigger="sub-anchor-gallery"]').click()
+        page.locator("#helpCenterModal").wait_for(state="visible", timeout=3000)
+        self.assertIn("Anchor Takes Gallery", page.locator("#helpContentPane h2").inner_text())
+        fig_img = page.locator("#helpContentPane .help-figure-card img").first
+        fig_img.wait_for(state="visible", timeout=3000)
+        page.wait_for_function("() => { const im = document.querySelector('#helpContentPane .help-figure-card img'); return Boolean(im && im.complete && im.naturalWidth > 100); }", timeout=5000)
+        self.assertGreaterEqual(page.locator("#helpContentPane .help-legend-item").count(), 5)
+        page.locator("#helpContentPane [data-help-zoom-src]").first.click()
+        page.locator("#helpImgZoomOverlay").wait_for(state="visible", timeout=3000)
+        page.keyboard.press("Escape")
+        page.locator("#helpImgZoomOverlay").wait_for(state="hidden", timeout=3000)
+        self.assertTrue(page.evaluate("() => document.getElementById('helpCenterModal')?.style.display === 'flex'"))
+        page.keyboard.press("Escape")
+        page.locator("#helpCenterModal").wait_for(state="hidden", timeout=3000)
+        self.assertTrue(page.evaluate("() => document.getElementById('anchorTakesGalleryModal')?.style.display === 'flex'"))
+        page.locator("#btnCloseAnchorGallery").click()
+        self.assertEqual(env["page_errors"], [])
+
+    def test_19_seamless_chain_panel_subdivide_help_and_clear(self):
+        """Seamless Continuity & Sub-Chunks card expands, opens help topic, subdivides scene, and clears."""
+        env = self._start_studio_session()
+        page = env["page"]
+        page.wait_for_function("() => window.state?._projectLoadedSeq > 0", timeout=10000)
+
+        # Ensure Scene Inspector has S01 selected and open Chunks tab
+        page.evaluate("() => window.selectScene?.(0)")
+        page.locator('.insp-tab-btn[data-insp-tab="chunks"]').click()
+        page.locator("#seamlessChainToggle").wait_for(state="visible", timeout=4000)
+
+        # Open help topic directly from ? icon without toggling expand
+        page.locator("#btnHelpSeamlessChain").click()
+        page.locator("#helpCenterModal").wait_for(state="visible", timeout=3000)
+        self.assertIn("Seamless Continuity", page.locator("#helpContentPane h2").inner_text())
+        page.keyboard.press("Escape")
+        page.locator("#helpCenterModal").wait_for(state="hidden", timeout=3000)
+
+        # Chunks tab auto-expands Seamless Continuity; subdivide S01 into 2 chunks
+        page.locator("#btnSubdivideChunks").wait_for(state="visible", timeout=3000)
+        page.fill("#chainSubdivideCount", "2")
+        page.locator("#btnSubdivideChunks").click()
+        page.locator(".seamless-chunk-item").first.wait_for(state="visible", timeout=5000)
+        self.assertEqual(page.locator(".seamless-chunk-item").count(), 2)
+        page.wait_for_function("() => (window.state?.renderQueue || []).some(t => (t.scene_id || '').toUpperCase() === 'S01' && (t.chunk_count || 0) === 2)", timeout=5000)
+
+        # Verify live chunk rendering status updates Scene Inspector c01 pill, Active Lane badge/phase, & Render Queue subline
+        page.evaluate("""() => {
+            const qItm = (window.state?.renderQueue || []).find(t => (t.scene_id || '').toUpperCase() === 'S01');
+            if (qItm) { qItm.status = 'rendering'; qItm.reason = 'MISSING FILE (TARGETED) (c01 1/2)'; window.renderQueueUI?.(); }
+            const pLoad = {
+                filename: qItm?.filename || 'S01_solo_832x480.mp4',
+                reason: 'MISSING FILE (TARGETED) (c01 1/2)',
+                pct: 42, step: 3, total_steps: 8, raw_phase: 'Denoising'
+            };
+            window.handleMultiEngineSSEEvent?.('[QUEUE_PROGRESS]', pLoad);
+            window.syncSeamlessChainLive?.(pLoad, '[QUEUE_PROGRESS]');
+        }""")
+        c01_txt = page.locator('[data-chunk-pill="c01"]').inner_text()
+        self.assertIn("Rendering", c01_txt)
+        self.assertIn("42%", c01_txt)
+        page.locator('.tab-btn[data-tab="console"]').click()
+        page.evaluate("""() => {
+            const qItm = (window.state?.renderQueue || []).find(t => (t.scene_id || '').toUpperCase() === 'S01');
+            const pLoad = {
+                filename: qItm?.filename || 'S01_solo_832x480.mp4',
+                reason: 'MISSING FILE (TARGETED) (c01 1/2)',
+                pct: 42, step: 3, total_steps: 8, raw_phase: 'Denoising'
+            };
+            if (qItm) { qItm.status = 'rendering'; qItm.reason = pLoad.reason; window.renderQueueUI?.(); }
+            window.handleMultiEngineSSEEvent?.('[QUEUE_PROGRESS]', pLoad);
+        }""")
+        lane_txt = page.locator(".multi-engine-lane").first.inner_text()
+        self.assertIn("c01 1/2", lane_txt)
+        self.assertIn("Chunk 1/2 (C01)", lane_txt)
+        page.locator('[data-queue-chunks-sid="S01"]').wait_for(state="visible", timeout=4000)
+        self.assertIn("C01", page.locator('[data-queue-chunks-sid="S01"]').inner_text())
+        # Verify chunked 4x5s vs monolithic 20s ETA estimator is strictly shorter & non-split
+        eta_cmp = page.evaluate("""() => {
+            const monoSc = { id: 'S99', start: 16, end: 36, resolution: '6', renderer: 1 };
+            const chSc = { ...monoSc, chunks: [
+                { id: 'c01', start_offset: 0, end_offset: 5 }, { id: 'c02', start_offset: 5, end_offset: 10 },
+                { id: 'c03', start_offset: 10, end_offset: 15 }, { id: 'c04', start_offset: 15, end_offset: 20 },
+            ] };
+            const mEst = window.estimateSceneRenderInfo?.(monoSc);
+            const cEst = window.estimateSceneRenderInfo?.(chSc);
+            const qRes = window.resolveQueueItemEstimate?.({ scene_id: 'S99', regime: 'split_window', estimated_seconds: mEst.total_estimated_seconds, estimated_str: mEst.total_estimated_formatted }, chSc, false);
+            return { mono: mEst.total_estimated_seconds, chunked: cEst.total_estimated_seconds, regime: cEst.regime, isSplit: cEst.is_split_window, qRes };
+        }""")
+        self.assertEqual(eta_cmp["regime"], "chunked")
+        self.assertFalse(eta_cmp["isSplit"])
+        self.assertLess(eta_cmp["chunked"], eta_cmp["mono"])
+        self.assertLess(eta_cmp["qRes"]["seconds"], eta_cmp["mono"])
+        done_chk = page.evaluate("""() => {
+            const oldMono = { scene_id: 'S01', history_id: 'take:tk_mono', status: 'completed', filename: 'S01_solo_832x480(2).mp4' };
+            const newChunked = { scene_id: 'S01', history_id: 'take:tk_ch', status: 'completed', chunk_count: 2, chunks_progress: [{ id: 'c01', status: 'rendered' }, { id: 'c02', status: 'rendered' }] };
+            return {
+                oldSub: window.renderQueueRowSubline?.(oldMono),
+                oldBadge: window.renderQueueChainBadge?.(oldMono),
+                newSub: window.renderQueueRowSubline?.(newChunked),
+                newBadge: window.renderQueueChainBadge?.(newChunked),
+            };
+        }""")
+        self.assertEqual(done_chk["oldSub"], "")
+        self.assertEqual(done_chk["oldBadge"], "")
+        self.assertIn("C01 ✓", done_chk["newSub"])
+        self.assertIn("2c", done_chk["newBadge"])
+        page.locator('.tab-btn[data-tab="timeline"]').click()
+        page.locator('.insp-tab-btn[data-insp-tab="chunks"]').click()
+
+        # Verify multi-line chunk prompt textarea auto-sizes to full height & stays unclipped across tab switches
+        long_prompt = "Shot 1 wide lobby pan through dust\nLine 2 emerald booth warm glow\nLine 3 glass awning drizzle reflections\nLine 4 brass door push-in\nLine 5 soft dissolve hold\nLine 6 ambient corridor hum"
+        page.locator('[data-chunk-card="c01"] .seamless-chunk-prompt').fill(long_prompt)
+        page.locator('.insp-tab-btn[data-insp-tab="render"]').click()
+        page.locator('.insp-tab-btn[data-insp-tab="chunks"]').click()
+        ta_box = page.evaluate("""() => {
+            const ta = document.querySelector('[data-chunk-card="c01"] .seamless-chunk-prompt');
+            return { sh: ta.scrollHeight, ch: ta.clientHeight };
+        }""")
+        self.assertGreater(ta_box["sh"], 85)
+        self.assertGreaterEqual(ta_box["ch"], ta_box["sh"] - 2)
+
+        # Verify chunk status cleans long Saving File path, stays inside its column, and demotes c01 when c02 starts
+        page.evaluate("""() => {
+            const qItm = (window.state?.renderQueue || []).find(t => (t.scene_id || '').toUpperCase() === 'S01');
+            const fn = qItm?.filename || 'S01_solo_832x480.mp4';
+            if (qItm) {
+                qItm.status = 'rendering';
+                qItm.chunks_progress = [{ id: 'c01', status: 'rendering', pct: 0 }, { id: 'c02', status: 'pending' }];
+            }
+            window.syncSeamlessChainLive?.({ filename: fn, reason: 'MISSING (c01 1/2)', pct: 0, raw_phase: 'Saving File S01_solo_832x480__c01.mp4' }, '[QUEUE_PROGRESS]');
+        }""")
+        c01_save = page.locator('[data-chunk-pill="c01"]').inner_text()
+        self.assertIn("Saving File", c01_save)
+        self.assertNotIn("S01_solo_832x480__c01", c01_save)
+        col_bounds = page.evaluate("""() => {
+            const card = document.querySelector('[data-chunk-card="c01"]');
+            const metaRect = card.firstElementChild.getBoundingClientRect();
+            const taRect = card.querySelector('.seamless-chunk-prompt').getBoundingClientRect();
+            return { metaRight: metaRect.right, taLeft: taRect.left };
+        }""")
+        self.assertLessEqual(col_bounds["metaRight"], col_bounds["taLeft"] + 1)
+        page.evaluate("""() => {
+            const qItm = (window.state?.renderQueue || []).find(t => (t.scene_id || '').toUpperCase() === 'S01');
+            const fn = qItm?.filename || 'S01_solo_832x480.mp4';
+            if (qItm) {
+                qItm.chunks_progress = [{ id: 'c01', status: 'rendered', frames: 120 }, { id: 'c02', status: 'rendering', pct: 76 }];
+            }
+            window.syncSeamlessChainLive?.({ filename: fn, reason: 'MISSING (c02 2/2)', pct: 76, step: 7, total_steps: 8, raw_phase: 'Denoising' }, '[QUEUE_PROGRESS]');
+        }""")
+        self.assertIn("✓ Rendered", page.locator('[data-chunk-pill="c01"]').inner_text())
+        self.assertFalse(page.evaluate("() => document.querySelector('[data-chunk-card=\"c01\"]').classList.contains('rendering')"))
+        c02_txt = page.locator('[data-chunk-pill="c02"]').inner_text()
+        self.assertIn("76%", c02_txt)
+        self.assertIn("Step 7/8", c02_txt)
+
+        # Clear chunks restores empty state cleanly
+        page.locator("#btnClearChunks").click()
+        page.wait_for_function("() => document.querySelectorAll('.seamless-chunk-item').length === 0", timeout=5000)
+        self.assertEqual(env["page_errors"], [])
+
+    def test_23_inspector_tabs_switching_persistence_badges_lock_and_layout(self):
+        """Scene Inspector 4 sub-tabs switch cleanly, persist across reloads, update badges, stay clickable when locked, and never overlap."""
+        env = self._start_studio_session()
+        page = env["page"]
+        self._click_scene_on_canvas(page, time_s=1.0, expected_id="S01")
+
+        # 1. Verify all 4 tab buttons are visible and zero horizontal/vertical overlap at 1440x900 & 1100x800 split view
+        for vp in ({"width": 1440, "height": 900}, {"width": 1100, "height": 800}):
+            page.set_viewport_size(vp)
+            if vp["width"] == 1100:
+                page.locator('.tab-btn[data-tab="anchors"]').click()
+                page.wait_for_timeout(120)
+            tab_rects = page.evaluate("""() => Array.from(document.querySelectorAll('#inspectorTabsBar .insp-tab-btn')).map(el => {
+              const r = el.getBoundingClientRect();
+              return { tab: el.dataset.inspTab, x: r.left, r: r.right, y: r.top, b: r.bottom, w: r.width, h: r.height };
+            })""")
+            self.assertEqual([t["tab"] for t in tab_rects], ["render", "prompt", "chunks", "takes"])
+            for t in tab_rects:
+                self.assertGreater(t["w"], 50, f"Tab too narrow in {vp}: {t}")
+                self.assertGreater(t["h"], 20, f"Tab too short in {vp}: {t}")
+            for i in range(len(tab_rects)):
+                for j in range(i + 1, len(tab_rects)):
+                    a, b = tab_rects[i], tab_rects[j]
+                    x_ov = min(a["r"], b["r"]) - max(a["x"], b["x"])
+                    y_ov = min(a["b"], b["b"]) - max(a["y"], b["y"])
+                    self.assertFalse(x_ov > 2 and y_ov > 2, f"Inspector tab overlap in {vp}: {a} vs {b}")
+
+        page.locator('.tab-btn[data-tab="timeline"]').click()
+        page.set_viewport_size({"width": 1440, "height": 900})
+
+        # 2. Switch across all 4 tabs and verify strict single-panel visibility
+        expected_els = {
+            "render": "#sceneMode",
+            "prompt": "#scenePrompt",
+            "chunks": "#btnSubdivideChunks",
+            "takes": "#sceneClipPreviewPane",
+        }
+        for tab_id, vis_sel in expected_els.items():
+            page.locator(f'.insp-tab-btn[data-insp-tab="{tab_id}"]').click()
+            page.locator(vis_sel).wait_for(state="visible", timeout=3000)
+            active_panels = page.evaluate("""() => Array.from(document.querySelectorAll('#inspectorForm > .insp-tab-panel'))
+              .filter(p => getComputedStyle(p).display !== 'none')
+              .map(p => p.dataset.inspPanel)""")
+            self.assertEqual(active_panels, [tab_id])
+
+        # 3. Verify live tab badges update when modifying Render filters, Prompt mode/negatives, and Chunks continue_from
+        page.locator('.insp-tab-btn[data-insp-tab="render"]').click()
+        page.locator("#sceneFilterDeband").select_option("true")
+        self.assertIn("1 ovr", page.locator("#inspTabBadgeRender").inner_text())
+
+        page.locator('.insp-tab-btn[data-insp-tab="prompt"]').click()
+        page.locator("#btnPromptModeComponents").click()
+        page.locator("#sceneNegativeMode").select_option("override")
+        page.wait_for_function("() => (document.getElementById('inspTabBadgePrompt')?.textContent || '').includes('Mod')", timeout=3000)
+        prompt_rect_h = page.evaluate("() => document.getElementById('compCamera')?.getBoundingClientRect()?.height || 0")
+        self.assertGreater(prompt_rect_h, 24)
+
+        page.locator('.insp-tab-btn[data-insp-tab="chunks"]').click()
+        page.locator("#chainContinueFrom").wait_for(state="visible", timeout=3000)
+        page.evaluate("""() => {
+          const idx = window.state.projectData.scenes.findIndex(s => s.id === 'S02');
+          window.selectScene(idx);
+        }""")
+        page.locator("#chainContinueFrom").select_option("S01")
+        self.assertIn("←S01", page.locator("#inspTabBadgeChunks").inner_text())
+
+        # 4. Persistence across reload & locking keeps tab buttons clickable
+        page.reload(wait_until="domcontentloaded")
+        page.wait_for_function("() => window.state?.projectData?.scenes?.length >= 2", timeout=15000)
+        self._click_scene_on_canvas(page, time_s=1.0, expected_id="S01")
+        self.assertEqual(page.evaluate("() => window.getActiveInspectorSubtab?.()"), "chunks")
+
+        page.locator("#btnToggleSceneLock").click()
+        page.wait_for_function("() => Boolean(window.state.projectData.scenes[0]?.locked)", timeout=5000)
+        for tab_id in ("render", "prompt", "takes", "chunks"):
+            btn = page.locator(f'.insp-tab-btn[data-insp-tab="{tab_id}"]')
+            self.assertFalse(btn.is_disabled(), f"Tab button {tab_id} must stay clickable when scene is locked")
+            btn.click()
+            self.assertEqual(page.evaluate("() => window.getActiveInspectorSubtab?.()"), tab_id)
+        self.assertTrue(page.locator("#btnSubdivideChunks").is_disabled())
+        self.assertEqual(env["page_errors"], [])
+
+    def test_24_unrendered_timeline_strip_includes_chunk_start_anchors(self):
+        """Unrendered scenes on the timeline canvas tile each chunk's start anchor (and inherit continuations) until rendered."""
+        env = self._start_studio_session()
+        page = env["page"]
+        ffmpeg_bin = resolve_ffmpeg_path(WORKSPACE_ROOT, "", None)
+        _make_tiny_jpg(ffmpeg_bin, env["proj_dir"] / "work" / "anchors" / "A03_Green.jpg", "darkgreen")
+
+        cfg = json.loads(env["cfg_path"].read_text(encoding="utf-8"))
+        cfg["anchors"].append({"id": "A03", "filename": "A03_Green.jpg", "seed": 1003, "prompt": "Green cue frame"})
+        cfg["scenes"][0]["start"] = 0.0
+        cfg["scenes"][0]["end"] = 4.0
+        cfg["scenes"][0]["chunks"] = [
+            {"id": "c01", "start_offset": 0.0, "end_offset": 1.0, "prompt": "seg1"},
+            {"id": "c02", "start_offset": 1.0, "end_offset": 2.0, "prompt": "seg2"},
+            {"id": "c03", "start_offset": 2.0, "end_offset": 3.0, "anchor": "A02_Wide.jpg", "prompt": "seg3"},
+            {"id": "c04", "start_offset": 3.0, "end_offset": 4.0, "anchor": "A03_Green.jpg", "prompt": "seg4"},
+        ]
+        cfg["scenes"][1]["start"] = 4.0
+        cfg["scenes"][1]["end"] = 6.0
+        env["cfg_path"].write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+        page.reload(wait_until="domcontentloaded")
+        page.wait_for_function("() => window.state?.projectData?.scenes?.length >= 2 && window.state?._projectLoadedSeq > 0 && window.state._projectLoadedSeq === window.state._projectLoadSeq", timeout=15000)
+
+        # Wait until all 3 anchor images load and draw distinct red/green/blue chunk spans on initial unrendered timeline
+        page.wait_for_function("""() => {
+            const c = document.getElementById('waveformCanvas');
+            const ctx = c.getContext('2d');
+            const pps = window.state.pixelsPerSecond * (window.state.zoom || 1);
+            const px = (t) => ctx.getImageData(Math.round(t * pps), 125, 1, 1).data;
+            const c1 = px(0.5), c2 = px(1.5), c3 = px(2.5), c4 = px(3.5);
+            return (c1[2] - c1[0] > 70) && (c2[2] - c2[0] > 70)
+                && (c3[0] - c3[2] > 70) && (c4[1] - c4[0] > 45 && c4[1] - c4[2] > 45);
+        }""", timeout=10000)
+
+        # Select S01 -> Chunks tab -> change c02 start image to A03_Green.jpg -> updates unrendered strip live
+        self._click_scene_on_canvas(page, time_s=0.5, expected_id="S01")
+        page.locator('.insp-tab-btn[data-insp-tab="chunks"]').click()
+        page.locator('[data-chunk-field="anchor"][data-chunk-idx="1"]').wait_for(state="visible", timeout=5000)
+        page.locator('[data-chunk-field="anchor"][data-chunk-idx="1"]').select_option("A03_Green.jpg")
+        page.wait_for_function("""() => {
+            const c = document.getElementById('waveformCanvas');
+            const ctx = c.getContext('2d');
+            const pps = window.state.pixelsPerSecond * (window.state.zoom || 1);
+            const d = ctx.getImageData(Math.round(1.5 * pps), 125, 1, 1).data;
+            return (d[1] - d[0] > 45) && (d[1] - d[2] > 45);
+        }""", timeout=10000)
+
+        # Verify span merging & shorthand AID lookup via exposed resolver helper
+        spans_summary = page.evaluate("""() => {
+            const sc = {
+                id: 'S99', start: 0, end: 8, anchor: 'A01_Lead.jpg',
+                chunks: [
+                    { id: 'c01', start_offset: 0, end_offset: 2 },
+                    { id: 'c02', start_offset: 2, end_offset: 4 },
+                    { id: 'c03', start_offset: 4, end_offset: 6, anchor: 'A02' },
+                    { id: 'c04', start_offset: 6, end_offset: 8 },
+                ],
+            };
+            const spans = window.resolveSceneTimelineAnchorSpans(sc, window.state.assets.anchors, window.extractAnchorId, window.state.currentSlug);
+            return spans.map(s => [s.startFrac, s.endFrac, s.resolved?.key || null]);
+        }""")
+        self.assertEqual(spans_summary, [[0, 0.5, "A01_Lead.jpg"], [0.5, 1, "A02_Wide.jpg"]])
+
+        # Once the scene video clip is rendered, the video filmstrip overrides the unrendered anchor strip
+        _make_dummy_mp4(ffmpeg_bin, env["proj_dir"] / "work" / "renders" / "S01_solo_832x480.mp4", duration_s=4.0, color="purple")
+        page.locator("#btnRefreshProject").click()
+        page.wait_for_function("""() => {
+            const c = document.getElementById('waveformCanvas');
+            const ctx = c.getContext('2d');
+            const pps = window.state.pixelsPerSecond * (window.state.zoom || 1);
+            const d = ctx.getImageData(Math.round(3.5 * pps), 125, 1, 1).data;
+            return (d[0] - d[1] > 40) && (d[2] - d[1] > 40);
+        }""", timeout=12000)
         self.assertEqual(env["page_errors"], [])
 
 

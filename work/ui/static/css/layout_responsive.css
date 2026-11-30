@@ -255,7 +255,8 @@
   box-sizing: border-box;
 }
 
-/* Padding & 1x Filter compact horizontal flow inside Accordion */
+/* Padding & 1x Filter compact horizontal flow */
+#inspFiltersPanel .insp-filters-body,
 #inspectorGroupFilters .insp-collapsible-body {
   display: flex;
   flex-wrap: wrap;

@@ -744,9 +744,9 @@
    "negative_prompt": "split-screen, split frame, vertical divider, dividing line, vertical seam, border, two panels, split image"
   },
   "20": {
-   "name": "LTX-2 2.5 Distilled 22B + Ingredients Ref Sheet (8-Step)",
+   "name": "LTX-2 2.5 Distilled 22B + Ingredients Ref Sheet (2-Phase 8-Step)",
    "model_type": "ltx2_25_22B_distilled",
-   "suitability_notes": "Rank #20 (Reuses LTX-2.5 Distilled Base + Ingredients IC-LoRA): Auto-composes scene/character reference images into a clean white-background grid sheet (video_prompt_type=I) while keeping Start/End anchors, audio lip-sync (AS), and sliding windows. Automatically disables Ingredients on Two-Pass Pass 2 (MVGA).",
+   "suitability_notes": "Rank #20 (Reuses LTX-2.5 Distilled Base + Ingredients IC-LoRA): Auto-whitens chroma studio backgrounds and composes reference images into a clean white-background grid sheet (video_prompt_type=I), using Distilled 2-phase (half-res Stage 1 + Stage 2 spatial refiner) with Start/End anchors, audio lip-sync (AS), and sliding windows. Best on single-window scenes or Start Anchors already framing the character; auto-disables Ingredients on Pass 2 MVGA.",
    "frames_formula": "ltx2",
    "prompt_style": "ltx2",
    "ref_mode": "ltx2_ingredients",
@@ -755,7 +755,7 @@
    "supports_end_anchor": true,
    "max_image_refs": 6,
    "num_inference_steps": 8,
-   "guidance_phases": 1,
+   "guidance_phases": 2,
    "sample_solver": "euler",
    "audio_prompt_type": "AS",
    "pass2_video_prompt_type": "MVGA",

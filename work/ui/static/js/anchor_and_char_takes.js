@@ -295,7 +295,7 @@
       const defNewLabel = `${baseStem}_s${t.seed}`;
       card.innerHTML = `
         <div class="anchor-gallery-imgwrap">
-          <img src="${esc(imgUrl)}" alt="${esc(t.take_id)}" title="Click to view fullscreen &amp; use Left/Right arrows to compare takes">
+          <img src="${esc(imgUrl)}" alt="${esc(t.take_id)}" loading="lazy" decoding="async" title="Click to view fullscreen &amp; use Left/Right arrows to compare takes">
           <label class="gallery-take-check-badge" title="Select take for batch delete (Shift+click for range)"><input type="checkbox" class="gallery-take-select-chk" ${isSel ? "checked" : ""}> Take #${idx + 1}</label>
           ${isAct ? `<span style="position:absolute;top:8px;right:8px;font-size:10.5px;font-weight:700;padding:2px 8px;border-radius:4px;background:rgba(16,185,129,0.22);color:#6ee7b7;border:1px solid rgba(16,185,129,0.5);">✓ ACTIVE ANCHOR</span>` : ""}
         </div>
@@ -365,6 +365,7 @@
   }
 
   function renderAllAnchorTakeStrips() {
+    if (!document.getElementById("tab-anchors")?.classList?.contains("active")) return;
     const slug = encodeURIComponent(window.state?.currentSlug || "");
     const slots = document.querySelectorAll?.("#anchorCardsContainer .anchor-takes-slot") || [];
     slots.forEach((slotEl) => {
@@ -395,7 +396,7 @@
         const imgUrl = `/media/${slug}/anchor/${t.rel_path}?t=${t.created_at || ""}`;
         const esc = window.escapeHtml || ((x) => String(x || ""));
         tile.innerHTML = `
-          <img src="${esc(imgUrl)}" alt="${esc(t.take_id)}" title="Click to open take #${idx + 1} (seed ${t.seed}${t.resolution ? `, ${t.resolution}` : ""}) in new tab">
+          <img src="${esc(imgUrl)}" alt="${esc(t.take_id)}" loading="lazy" decoding="async" title="Click to open take #${idx + 1} (seed ${t.seed}${t.resolution ? `, ${t.resolution}` : ""}) in new tab">
           <div style="display:flex;justify-content:space-between;align-items:center;">
             <span style="font-weight:700;color:${isAct ? "#6ee7b7" : "#cbd5e1"};" title="${esc(t.resolution || "")}">#${idx + 1} • s${esc(t.seed)}</span>
             ${isAct ? `<span style="font-size:8.5px;padding:1px 4px;border-radius:3px;background:rgba(16,185,129,0.2);color:#6ee7b7;font-weight:700;">ACTIVE</span>` : (t.resolution ? `<span style="font-size:8.5px;color:var(--text-muted);">${esc(t.resolution)}</span>` : "")}
@@ -601,7 +602,7 @@
           tile.className = `anchor-take-tile${isUsed ? " is-active" : ""}`;
           const imgUrl = `/media/${slug}/ref/${t.rel_path}?t=${t.created_at || ""}`;
           tile.innerHTML = `
-            <img src="${esc(imgUrl)}" alt="${esc(t.take_id)}" title="Click to open character take #${idx + 1} in new tab">
+            <img src="${esc(imgUrl)}" alt="${esc(t.take_id)}" loading="lazy" decoding="async" title="Click to open character take #${idx + 1} in new tab">
             <div style="display:flex;justify-content:space-between;align-items:center;">
               <span style="font-weight:700;color:${isUsed ? "#6ee7b7" : "#cbd5e1"};">#${idx + 1}${t.seed ? ` • s${esc(t.seed)}` : ""}</span>
               ${isUsed ? `<span style="font-size:8.5px;padding:1px 4px;border-radius:3px;background:rgba(16,185,129,0.2);color:#6ee7b7;font-weight:700;">IN USE</span>` : ""}

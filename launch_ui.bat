@@ -106,12 +106,13 @@ echo   Root Dir   : %PIPELINE_ROOT%
 echo   Python Env : %PINOKIO_PY%
 echo ============================================================================
 echo.
+set "_UI_ARGS=--port 7860"
 if not "%MVG_NO_BROWSER%"=="1" (
     echo Launching your browser at http://127.0.0.1:7860 ...
-    start "" cmd /c "timeout /t 1 /nobreak >nul && start http://127.0.0.1:7860"
+    set "_UI_ARGS=--port 7860 --open-browser"
 )
 
-"%PINOKIO_PY%" -u "%PIPELINE_ROOT%\work\ui\server.py" --port 7860
+"%PINOKIO_PY%" -u "%PIPELINE_ROOT%\work\ui\server.py" %_UI_ARGS%
 if not "%ERRORLEVEL%"=="0" (
     echo.
     echo [ERROR] UI Server exited with code %ERRORLEVEL%.

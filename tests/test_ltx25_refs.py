@@ -141,6 +141,7 @@ class TestLtx25MultiReference(unittest.TestCase):
         self.assertEqual(get_video_ref_mode(vr["9"]), "h3_ref2va")
         self.assertEqual(snap_ltx2_resolution("1280x720"), "1280x704")
         self.assertEqual(snap_ltx2_resolution("1344x768"), "1344x768")
+        self.assertEqual(vr["20"]["guidance_phases"], 2)
 
     def test_02_msr_task_contract_and_guards(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -324,6 +325,154 @@ class TestLtx25MultiReference(unittest.TestCase):
             est19 = estimate_scene_render_time(ctx.scenes[0], ctx=None)
             self.assertGreater(est19["estimated_seconds"], 0)
             self.assertEqual((est19["frames"] - 1) % 8, 0)
+
+    def test_05_relocation_relative_paths_and_settings_diff(self):
+        from pipeline.media_utils import render_settings_of, settings_change_reason
+        from pipeline.project_paths import relativize_project_path
+        from pipeline.stage2_scenes import run_stage2_scenes
+        from pipeline.takes import after_scene_render, load_takes_manifest
+        from pipeline.wgp_bridge import LazyWgpSession
+
+        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+            pdir1, cfg_path1 = self._build_proj(Path(tmp1), slug="moved_proj")
+            pdir2, cfg_path2 = self._build_proj(Path(tmp2), slug="moved_proj")
+
+            # 1. Legacy relocated paths normalize to clean relative paths
+            legacy_ref = r"C:\Users\bugbl\AppData\Local\Temp\MusicVideoGeneration\projects\moved_proj\work\anchors\A01_stage.jpg"
+            self.assertEqual(relativize_project_path(legacy_ref, base_dir=pdir2), "work/anchors/A01_stage.jpg")
+
+            ctx2 = ProjectContext(cfg_path2)
+            a01 = pdir2 / "work" / "anchors" / "A01_stage.jpg"
+            wav = pdir2 / "audio" / "female.wav"
+            task_msr = ctx2.make_video_task(
+                "S01_solo_1344x768", ctx2.scenes[0]["prompt"], 97, 101, a01, wav,
+                ctx2.video_renderers["19"], sc=ctx2.scenes[0],
+            )
+            rs = render_settings_of(task_msr, base_dir=ctx2.project_dir)
+            self.assertEqual(
+                rs["image_refs"],
+                ["work/anchors/A01_stage.jpg", "references/maya/front.jpg", "references/liam/front.jpg"],
+            )
+
+            # 2. Legacy absolute image_refs in settings_store must NOT false-trigger settings change after move
+            out_mp4 = pdir2 / "work" / "renders" / "S01_solo_1344x768.mp4"
+            _make_dummy_mp4(self.ffmpeg, out_mp4)
+            legacy_store = {
+                "S01_solo_1344x768": {
+                    **rs,
+                    "image_refs": [
+                        r"C:\Users\bugbl\AppData\Local\Temp\MusicVideoGeneration\projects\moved_proj\work\anchors\A01_stage.jpg",
+                        r"C:\Users\bugbl\AppData\Local\Temp\MusicVideoGeneration\projects\moved_proj\references\maya\front.jpg",
+                        r"C:\Users\bugbl\AppData\Local\Temp\MusicVideoGeneration\projects\moved_proj\references\liam\front.jpg",
+                    ],
+                }
+            }
+            self.assertIsNone(settings_change_reason(self.ffmpeg, legacy_store, "S01_solo_1344x768", task_msr, out_mp4, True))
+
+            # Genuine ref change STILL triggers settings_change_reason with clean relative paths
+            changed_store = {"S01_solo_1344x768": {**rs, "image_refs": ["work/anchors/A01_stage.jpg"]}}
+            diff_msg = settings_change_reason(self.ffmpeg, changed_store, "S01_solo_1344x768", task_msr, out_mp4, True)
+            self.assertIsNotNone(diff_msg)
+            self.assertIn("RENDER SETTINGS CHANGED", diff_msg)
+            self.assertNotIn(str(pdir2), diff_msg)
+
+            # 3. Ingredients sheet cache hash is identical across moved locations
+            s1 = compose_ingredients_sheet(
+                [pdir1 / "references" / "prop_guitar.jpg", pdir1 / "references" / "prop_hat.jpg"],
+                cache_dir=pdir1 / "work" / "jobs" / "ingredients_cache",
+                ffmpeg_bin=self.ffmpeg,
+            )
+            s2 = compose_ingredients_sheet(
+                [pdir2 / "references" / "prop_guitar.jpg", pdir2 / "references" / "prop_hat.jpg"],
+                cache_dir=pdir2 / "work" / "jobs" / "ingredients_cache",
+                ffmpeg_bin=self.ffmpeg,
+            )
+            self.assertEqual(s1.name, s2.name)
+
+            # 4. Dummy stage2 + stage3 + takes_manifest persist relative paths only (no drive prefixes)
+            state2 = ctx2.load_state_hashes()
+            run_stage2_scenes(ctx2, LazyWgpSession(ctx2), state2, ["ALL"], set(), dummy_render=True)
+            v3_manifest_txt = (ctx2.jobs_dir / "v3_manifest.json").read_text(encoding="utf-8")
+            concat_txt = (ctx2.trimmed_dir / "concat_list.txt").read_text(encoding="utf-8")
+            takes_txt = (pdir2 / "work" / "takes_manifest.json").read_text(encoding="utf-8")
+            state_txt = (ctx2.jobs_dir / "state_hashes.json").read_text(encoding="utf-8")
+            self.assertNotIn(str(pdir2).replace("\\", "/"), v3_manifest_txt.replace("\\", "/"))
+            self.assertNotIn(str(pdir2).replace("\\", "/"), concat_txt.replace("\\", "/"))
+            self.assertNotIn(str(pdir2).replace("\\", "/"), takes_txt.replace("\\", "/"))
+            self.assertNotIn(str(pdir2).replace("\\", "/"), state_txt.replace("\\", "/"))
+            mf = load_takes_manifest(pdir2)
+            s01_take_rs = mf["scenes"]["S01"]["takes"][-1]["render_settings"]
+            self.assertEqual(
+                s01_take_rs.get("image_refs"),
+                ["work/anchors/A01_stage.jpg", "references/maya/front.jpg", "references/liam/front.jpg"],
+            )
+            self.assertTrue(str(s01_take_rs.get("audio_guide", "")).startswith("work/audio/"))
+
+    def test_06_ingredients_chroma_backdrop_whitening(self):
+        import subprocess
+        from pipeline.ltx_chroma import clean_chroma_backdrop_ref, decode_rgb_bytes
+
+        def _make_framed_jpg(out_p: Path, bg_hex: str, fg_hex: str, size: str = "320x240") -> None:
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            vf = "drawbox=x=100:y=50:w=120:h=140:color=" + fg_hex + "@1:t=fill"
+            subprocess.run(
+                [str(self.ffmpeg), "-v", "error", "-y", "-f", "lavfi", "-i", f"color=c={bg_hex}:s={size}", "-vf", vf, "-frames:v", "1", "-q:v", "2", str(out_p)],
+                check=True,
+                capture_output=True,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir, _ = self._build_proj(Path(tmp), slug="chroma_proj")
+            purple_subject = pdir / "references" / "purple_maria.jpg"
+            neutral_photo = pdir / "references" / "neutral_maria.jpg"
+            solid_crimson = pdir / "references" / "solid_crimson.jpg"
+            _make_framed_jpg(purple_subject, "#a834d0", "#909090")
+            _make_framed_jpg(neutral_photo, "#3e3e3e", "#d0d0d0")
+            _make_color_jpg(self.ffmpeg, solid_crimson, "crimson")
+
+            cache_dir = pdir / "work" / "jobs" / "ingredients_cache"
+            # 1. Neutral photo & uniform 100% solid crimson are untouched
+            self.assertEqual(clean_chroma_backdrop_ref(neutral_photo, cache_dir, self.ffmpeg), neutral_photo)
+            self.assertEqual(clean_chroma_backdrop_ref(solid_crimson, cache_dir, self.ffmpeg), solid_crimson)
+
+            # 2. Purple chroma studio ref is whitened cleanly while interior subject remains intact
+            cleaned = clean_chroma_backdrop_ref(purple_subject, cache_dir, self.ffmpeg)
+            self.assertNotEqual(cleaned, purple_subject)
+            decoded = decode_rgb_bytes(cleaned, self.ffmpeg)
+            self.assertIsNotNone(decoded)
+            w, h, raw = decoded
+            corner = (raw[10 * w * 3 + 10 * 3], raw[10 * w * 3 + 10 * 3 + 1], raw[10 * w * 3 + 10 * 3 + 2])
+            center_idx = ((h // 2) * w + (w // 2)) * 3
+            center = (raw[center_idx], raw[center_idx + 1], raw[center_idx + 2])
+            self.assertGreaterEqual(min(corner), 245, f"Expected whitened corner, got {corner}")
+            self.assertLess(max(center), 200, f"Expected neutral subject preserved, got {center}")
+
+            # 3. Single-ref #20 Ingredients task uses cleaned sheet & guidance_phases=2
+            cfg_path = pdir / "chroma_proj.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["characters"]["maya"]["looks"]["stage"]["image_refs"] = ["references/purple_maria.jpg"]
+            cfg["scenes"][2]["renderer"] = 20
+            cfg["scenes"][2]["prompt"] = "@maya_stage sings."
+            cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+            ctx = ProjectContext(cfg_path)
+            task20 = ctx.make_video_task(
+                "S03_solo_1344x768", "@maya_stage sings.", 97, 303,
+                pdir / "work" / "anchors" / "A01_stage.jpg", pdir / "audio" / "female.wav",
+                ctx.video_renderers["20"], sc=ctx.scenes[2],
+            )
+            self.assertEqual(task20["guidance_phases"], 2)
+            self.assertEqual(task20["remove_background_images_ref"], 0)
+            self.assertTrue(Path(task20["image_refs"][0]).name.startswith("clean_"))
+
+            # 4. Multi-ref sheet whitens cell 2 while leaving neutral cell 1 dark corners intact
+            sheet = compose_ingredients_sheet([neutral_photo, purple_subject], cache_dir=cache_dir, ffmpeg_bin=self.ffmpeg)
+            s_dec = decode_rgb_bytes(sheet, self.ffmpeg)
+            self.assertIsNotNone(s_dec)
+            sw, sh, sraw = s_dec
+            c1_off = ((sh // 2) * sw + 20) * 3
+            c2_off = ((sh // 2) * sw + (sw - 20)) * 3
+            self.assertLess(max(sraw[c1_off], sraw[c1_off + 1], sraw[c1_off + 2]), 100)
+            self.assertGreaterEqual(min(sraw[c2_off], sraw[c2_off + 1], sraw[c2_off + 2]), 240)
 
 
 if __name__ == "__main__":

@@ -201,15 +201,18 @@ function updateInspectorSceneHeader(sc) {
   const padTotal = Number((est.head_pad + est.tail_pad).toFixed(2));
   const padNote = padTotal > 0 ? ` (+${padTotal}s pad)` : "";
   const isSpill = est.is_split_window;
-  const isMultiWin = est.window_count > 1;
+  const isChunked = est.regime === "chunked";
+  const isMultiWin = !isChunked && est.window_count > 1;
   const badgeBg = isMultiWin ? "rgba(239,68,68,0.18)" : isSpill ? "rgba(245,158,11,0.18)" : "rgba(56,189,248,0.14)";
   const badgeBorder = isMultiWin ? "rgba(239,68,68,0.5)" : isSpill ? "rgba(245,158,11,0.5)" : "rgba(56,189,248,0.35)";
   const badgeColor = isMultiWin ? "#fca5a5" : isSpill ? "#fcd34d" : "#7dd3fc";
   const saveNote = est.split_savings_seconds >= 120 ? ` — Split ≤9.3s to save ~${est.split_savings_formatted}` : "";
-  const warnLabel = isMultiWin ? ` (${est.window_count} Windows${saveNote})` : isSpill ? ` (VRAM Spill${saveNote})` : "";
+  const chCount = est.chunk_count || est.window_count;
+  const warnLabel = isMultiWin ? ` (${est.window_count} Windows${saveNote})` : isSpill ? ` (VRAM Spill${saveNote})` : isChunked ? ` (${chCount} Chunks)` : "";
   const passDetail = est.is_two_pass ? `2 passes: ~${est.passes.map((p) => p.estimated_formatted).join(" + ~")}` : "1 pass";
-  const tip = `Quantized Frames: ${est.quantized_frames}f (ceiling: ${est.next_quantum_max_sec}s — ${est.quantum_headroom_sec}s headroom before +${est.quantum_step || 17}f step)&#10;Effective Length: ${est.effective_seconds}s (${dur}s edit${padNote})&#10;Model: [#${est.model_id || 1}] ${escapeHtml(est.model_name || "Video Model")} (${passDetail})&#10;Windowing: ${est.window_count} window${est.window_count > 1 ? "s" : ""} (${est.regime} regime @ ${est.resolution})&#10;Estimated Render Time: ~${est.total_estimated_formatted}${est.split_savings_seconds >= 60 ? ` (Splitting in half saves ~${est.split_savings_formatted})` : ""}`;
-  sceneIdEl.innerHTML = `<span style="font-size: 16px; font-weight: 700; color: var(--primary);">Scene ${escapeHtml(sc.id)}</span>${lockTag} <span style="font-size: 12px; font-weight: normal; color: var(--text-muted); margin-left: 10px;">${sc.start.toFixed(1)}s – ${sc.end.toFixed(1)}s${padNote} &bull; ${est.effective_seconds.toFixed(2)}s (${est.quantized_frames} frames)</span> <span title="${tip}" style="font-size: 11px; font-weight: 600; margin-left: 8px; padding: 2px 7px; border-radius: 4px; background: ${badgeBg}; border: 1px solid ${badgeBorder}; color: ${badgeColor}; cursor: help;">${isMultiWin ? "🚨" : isSpill ? "⚠️" : "⏱️"} Est: ~${est.total_estimated_formatted}${warnLabel}</span>`;
+  const winTip = isChunked ? `${chCount} seamless chunks` : `${est.window_count} window${est.window_count > 1 ? "s" : ""}`;
+  const tip = `Quantized Frames: ${est.quantized_frames}f (ceiling: ${est.next_quantum_max_sec}s — ${est.quantum_headroom_sec}s headroom before +${est.quantum_step || 17}f step)&#10;Effective Length: ${est.effective_seconds}s (${dur}s edit${padNote})&#10;Model: [#${est.model_id || 1}] ${escapeHtml(est.model_name || "Video Model")} (${passDetail})&#10;Windowing: ${winTip} (${est.regime} regime @ ${est.resolution})&#10;Estimated Render Time: ~${est.total_estimated_formatted}${est.split_savings_seconds >= 60 ? ` (Splitting in half saves ~${est.split_savings_formatted})` : ""}`;
+  sceneIdEl.innerHTML = `<span style="font-size: 16px; font-weight: 700; color: var(--primary);">Scene ${escapeHtml(sc.id)}</span>${lockTag} <span style="font-size: 12px; font-weight: normal; color: var(--text-muted); margin-left: 10px;">${sc.start.toFixed(1)}s – ${sc.end.toFixed(1)}s${padNote} &bull; ${est.effective_seconds.toFixed(2)}s (${est.quantized_frames} frames)</span> <span title="${tip}" style="font-size: 11px; font-weight: 600; margin-left: 8px; padding: 2px 7px; border-radius: 4px; background: ${badgeBg}; border: 1px solid ${badgeBorder}; color: ${badgeColor}; cursor: help;">${isMultiWin ? "🚨" : isSpill ? "⚠️" : isChunked ? "🧩" : "⏱️"} Est: ~${est.total_estimated_formatted}${warnLabel}</span>`;
 }
 window.updateInspectorSceneHeader = updateInspectorSceneHeader;
 
@@ -300,6 +303,7 @@ function selectScene(idx) {
     // Markers
     updateSceneMarkersBar(sc);
     window.refreshInspectorCollapsibleBadges?.(sc);
+    window.renderSeamlessChainPanel?.(sc);
     if (window.updateSceneTakesUI) window.updateSceneTakesUI(sc);
     window.applyInspectorLockState?.(sc);
   } catch (err) {

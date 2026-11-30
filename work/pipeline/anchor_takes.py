@@ -38,12 +38,15 @@ def parse_anchor_batch_count(force_anchors: list[str], fn: str, sp: dict) -> int
     fn_up = fn.upper()
     stem_up = Path(fn).stem.upper()
     for raw_tok in force_anchors or []:
-        parts = re.split(r"[:*]", raw_tok.strip(), maxsplit=1)
+        parts = re.split(r"[:*@]", raw_tok.strip(), maxsplit=1)
         base = parts[0].strip().upper()
         aid_t = extract_anchor_id(base).upper()
         matched = base in ("ALL", "ALL-ANCHORS") or aid_t == aid_fn or base in (fn_up, stem_up)
         if matched and len(parts) == 2:
-            m = re.search(r"(\d+)", parts[1])
+            sfx = parts[1].strip()
+            if re.match(r"^s\d+$", sfx, re.IGNORECASE):
+                return 1
+            m = re.match(r"^x?(\d+)$", sfx, re.IGNORECASE)
             if m:
                 return max(1, min(99, int(m.group(1))))
     try:
@@ -706,8 +709,8 @@ def prepare_targeted_anchor_queue_items(
             is_iso = any(p.lower() == "isolate" for p in parts[2:])
             cnt = 1
             if not is_iso:
-                if len(parts) >= 3 and re.search(r"(\d+)", parts[2]):
-                    cnt = max(1, min(99, int(re.search(r"(\d+)", parts[2]).group(1))))
+                if len(parts) >= 3 and re.match(r"^x?(\d+)$", parts[2], re.IGNORECASE):
+                    cnt = max(1, min(99, int(re.match(r"^x?(\d+)$", parts[2], re.IGNORECASE).group(1))))
                 elif look.get("gen_count"):
                     try: cnt = max(1, min(99, int(look["gen_count"])))
                     except (TypeError, ValueError): cnt = 1
@@ -764,10 +767,11 @@ def prepare_targeted_anchor_queue_items(
                 from .prompts import align_anchor_resolution
                 res_val = align_anchor_resolution(str(sp.get("resolution") or shared_cfg.get("resolution") or rspec.get("resolution") or "1920x1080").strip(), rspec.get("model_type", ""))
                 base_seed = int(sp.get("seed", 42))
+                exp_seed = parse_anchor_explicit_seed(anc_tokens, fn) if anc_tokens else None
                 target_aids.add(aid.upper())
                 existing_takes = list((manifest.get("anchors", {}).get(aid.upper()) or {}).get("takes") or [])
                 queued_seeds = [{"seed": it.get("seed")} for it in items if str(it.get("anchor_id") or it.get("scene_id") or "").upper() == aid.upper() and it.get("status") in ("queued", "rendering") and it.get("seed") is not None]
-                batch_seeds = select_unused_take_seeds(existing_takes + queued_seeds, base_seed, cnt)
+                batch_seeds = [exp_seed] if exp_seed is not None else select_unused_take_seeds(existing_takes + queued_seeds, base_seed, cnt)
                 ext = target_file.suffix.lower() if target_file.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp") else ".jpg"
                 for b_idx, seed_val in enumerate(batch_seeds):
                     stem = clean_anchor_queue_stem(target_file.stem, seed_val)

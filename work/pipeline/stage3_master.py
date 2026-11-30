@@ -1,4 +1,6 @@
+import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -175,6 +177,165 @@ def _ensure_master_gap_clip(
     return ok
 
 
+def _concat_entry_path(clip_path: Path, concat_dir: Path) -> str:
+    try:
+        return Path(os.path.relpath(clip_path.resolve(), concat_dir.resolve())).as_posix()
+    except (OSError, ValueError):
+        return clip_path.as_posix()
+
+
+def _is_decodable_anchor_image(ffmpeg: Path, a_path: Path) -> bool:
+    if not (a_path.is_file() and a_path.stat().st_size > 0):
+        return False
+    try:
+        with open(a_path, "rb") as fh:
+            hdr = fh.read(16)
+    except OSError:
+        return False
+    if (
+        hdr.startswith(b"\xff\xd8\xff")
+        or hdr.startswith(b"\x89PNG\r\n\x1a\n")
+        or (len(hdr) >= 12 and hdr[:4] == b"RIFF" and hdr[8:12] == b"WEBP")
+        or hdr.startswith((b"GIF87a", b"GIF89a", b"BM"))
+    ):
+        return True
+    dims = probe_video_dimensions(ffmpeg, a_path)
+    return bool(dims and dims[0] > 0 and dims[1] > 0)
+
+
+def resolve_placeholder_segments(
+    ctx: ProjectContext,
+    sc: dict,
+    curr_sc: dict | None,
+    start_frame: int,
+    end_frame: int,
+    sc_start: float,
+) -> list[tuple[int, int, Path | None]]:
+    """Partitions a placeholder scene into `(start_frame, end_frame, anchor_path_or_none)` segments.
+
+    When a scene has `chunks` and chunks specify their own start `anchor`, each cut switches
+    to that chunk's start image while continuation chunks keep holding the current shot image.
+    Consecutive segments sharing the same resolved image path are merged to preserve exact frame sync.
+    """
+    sc_src = curr_sc or sc
+    scene_anchor_raw = str(sc_src.get("anchor") or sc.get("anchor") or "").strip()
+    chunks = [c for c in (sc_src.get("chunks") or []) if isinstance(c, dict)]
+
+    def _resolve_existing(raw_ref: str) -> Path | None:
+        if not raw_ref:
+            return None
+        _, a_path = ctx.resolve_anchor_path(raw_ref)
+        return a_path if _is_decodable_anchor_image(ctx.ffmpeg, a_path) else None
+
+    if not chunks:
+        return [(start_frame, end_frame, _resolve_existing(scene_anchor_raw))]
+
+    fps = float(getattr(ctx, "fps", 24) or 24)
+    orig_start = float(sc_src.get("start", sc_start) if "start" in sc_src else sc_start)
+    cur_anchor_raw = scene_anchor_raw
+    raw_spans: list[tuple[int, int, Path | None]] = []
+    cursor_f = start_frame
+
+    for idx, ch in enumerate(chunks):
+        raw_a = str(ch.get("anchor") or "").strip()
+        if idx == 0:
+            cur_anchor_raw = raw_a or scene_anchor_raw
+        elif raw_a:
+            cur_anchor_raw = raw_a
+        is_last = idx == len(chunks) - 1
+        c_end_abs = orig_start + float(ch.get("end_offset", 0.0) or 0.0)
+        seg_e_f = end_frame if is_last else max(start_frame, min(end_frame, int(round(c_end_abs * fps))))
+        if seg_e_f <= cursor_f:
+            continue
+        raw_spans.append((cursor_f, seg_e_f, _resolve_existing(cur_anchor_raw)))
+        cursor_f = seg_e_f
+
+    if cursor_f < end_frame:
+        if raw_spans:
+            s_f, _, l_path = raw_spans[-1]
+            raw_spans[-1] = (s_f, end_frame, l_path)
+        else:
+            raw_spans.append((start_frame, end_frame, _resolve_existing(scene_anchor_raw)))
+
+    merged: list[tuple[int, int, Path | None]] = []
+    for s_f, e_f, eff_path in raw_spans:
+        if merged and merged[-1][2] == eff_path:
+            ms, _, mp = merged[-1]
+            merged[-1] = (ms, e_f, mp)
+        else:
+            merged.append((s_f, e_f, eff_path))
+    return merged or [(start_frame, end_frame, _resolve_existing(scene_anchor_raw))]
+
+
+def _build_placeholder_ffmpeg_cmd(
+    ctx: ProjectContext,
+    segs: list[tuple[int, int, Path | None]],
+    target_frames: int,
+    res_tag: str,
+    ph_scale_filters: list[str],
+    timeline_end_s: float,
+    raw_fade_end: float | None,
+    dst_placeholder: Path,
+) -> list[str]:
+    """Builds the FFmpeg command to render a single- or multi-segment scene placeholder."""
+    fps = float(ctx.fps)
+    out_args = [
+        "-frames:v", str(target_frames),
+        "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+        "-color_range", "tv", "-pix_fmt", "yuv420p",
+        str(dst_placeholder),
+    ]
+    if len(segs) == 1:
+        s_f, e_f, seg_path = segs[0]
+        _, fade_f = resolve_scene_fade_filters(ctx.fade_out_last_s, raw_fade_end, s_f / fps, e_f / fps, timeline_end_s)
+        if seg_path is not None:
+            vf = [
+                *ph_scale_filters,
+                "scale=out_range=tv",
+                "format=yuv420p",
+                f"fps={ctx.fps}",
+                f"tpad=stop_mode=clone:stop={max(0, target_frames - 1)}",
+                f"trim=end_frame={target_frames}",
+                "setpts=PTS-STARTPTS",
+                *fade_f,
+            ]
+            return [str(ctx.ffmpeg), "-nostdin", "-y", "-framerate", str(ctx.fps), "-i", str(seg_path), "-vf", ",".join(vf), *out_args]
+        return [
+            str(ctx.ffmpeg), "-y", "-f", "lavfi",
+            "-i", f"color=c=black:s={res_tag}:r={ctx.fps}",
+            "-vf", "scale=out_range=tv,format=yuv420p,setsar=1:1",
+            *out_args,
+        ]
+
+    cmd = [str(ctx.ffmpeg), "-nostdin", "-y"]
+    fc_parts: list[str] = []
+    v_labels: list[str] = []
+    for m, (s_f, e_f, seg_path) in enumerate(segs):
+        seg_frames = max(1, e_f - s_f)
+        _, fade_f = resolve_scene_fade_filters(ctx.fade_out_last_s, raw_fade_end, s_f / fps, e_f / fps, timeline_end_s)
+        if seg_path is not None:
+            cmd.extend(["-framerate", str(ctx.fps), "-i", str(seg_path)])
+            chain = [
+                *ph_scale_filters,
+                "scale=out_range=tv",
+                "format=yuv420p",
+                f"fps={ctx.fps}",
+                f"tpad=stop_mode=clone:stop={max(0, seg_frames - 1)}",
+                f"trim=end_frame={seg_frames}",
+                "setpts=PTS-STARTPTS",
+                *fade_f,
+            ]
+        else:
+            dur_pad = (seg_frames + 2) / max(1.0, fps)
+            cmd.extend(["-f", "lavfi", "-i", f"color=c=black:s={res_tag}:r={ctx.fps}:d={dur_pad:.3f}"])
+            chain = [f"trim=end_frame={seg_frames}", "setpts=PTS-STARTPTS", "scale=out_range=tv", "format=yuv420p", "setsar=1:1"]
+        lbl = f"[v{m}]"
+        fc_parts.append(f"[{m}:v]{','.join(chain)}{lbl}")
+        v_labels.append(lbl)
+    fc_parts.append(f"{''.join(v_labels)}concat=n={len(segs)}:v=1:a=0,format=yuv420p[vout]")
+    return [*cmd, "-filter_complex", ";".join(fc_parts), "-map", "[vout]", *out_args]
+
+
 def assemble_progressive_master(
     ctx: ProjectContext,
     scene_meta: list[dict],
@@ -238,6 +399,8 @@ def assemble_progressive_master(
     prev_end_frame: int | None = None
     prev_end_s: float = 0.0
     first_sc_start_s: float | None = None
+    prev_seam_sc: dict | None = None
+    prev_seam_dst: Path | None = None
 
     for i, sc in enumerate(scene_meta):
         sid = sc["id"]
@@ -282,7 +445,7 @@ def assemble_progressive_master(
             gap_sig = f"gap_{prev_end_frame}_{raw_start_frame}_{res_str}_{ctx.fps}"
             if not _ensure_master_gap_clip(ctx, gap_clip, trim_cache, gap_frames, gap_sig, res_str, log_prefix=log_prefix):
                 return False
-            concat_lines.append(f"file '{gap_clip.as_posix()}'")
+            concat_lines.append(f"file '{_concat_entry_path(gap_clip, ctx.trimmed_dir)}'")
             start_frame = raw_start_frame
         else:
             start_frame = raw_start_frame
@@ -322,8 +485,15 @@ def assemble_progressive_master(
             trim_sig = f"{trim_sig}_{act_tk['take_id']}"
         if ff_sig:
             trim_sig = f"{trim_sig}_{ff_sig}"
+        raw_cont_src = src_clip.with_name(f"{src_clip.stem}__raw_cont.mp4") if (curr_sc and curr_sc.get("continue_from") and not curr_sc.get("chunks")) else None
+        raw_cont_fresh = bool(raw_cont_src and raw_cont_src.is_file() and raw_cont_src.stat().st_size > 1000 and (not src_clip.is_file() or raw_cont_src.stat().st_mtime >= src_clip.stat().st_mtime - 5.0))
+        eff_src_clip = raw_cont_src if raw_cont_fresh else src_clip
+        if curr_sc and curr_sc.get("continue_from") and prev_seam_sc and prev_seam_dst and prev_seam_dst.is_file():
+            seam_raw = curr_sc.get("seam_settings") or {}
+            seam_hash = hashlib.md5(json.dumps(seam_raw, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+            trim_sig = f"{trim_sig}_cf_{prev_seam_sc.get('id')}_{round(prev_seam_dst.stat().st_mtime, 1)}_{seam_hash}"
 
-        if src_clip.exists() and src_clip.stat().st_size > 50000:
+        if eff_src_clip.exists() and eff_src_clip.stat().st_size > 50000:
             rendered_count += 1
             active_clip = dst_clip
             clip_scale_filters = build_stage3_scale_filters(
@@ -332,7 +502,7 @@ def assemble_progressive_master(
             )
             needs_encode = (
                 (not dst_clip.exists())
-                or (dst_clip.stat().st_mtime < src_clip.stat().st_mtime)
+                or (dst_clip.stat().st_mtime < eff_src_clip.stat().st_mtime)
                 or (trim_cache.get(dst_clip.name) != trim_sig)
             )
             if not needs_encode and dst_clip.exists():
@@ -351,7 +521,7 @@ def assemble_progressive_master(
                 _emit_stitch_progress(5 + int((i / total_scenes) * 70), f"Trimming & scaling scene {i + 1}/{total_scenes} ({sid})", f"Encoding {dst_clip.name}", i + 1, total_scenes)
                 trim_offset_s = head_offset_s
                 if trim_offset_s > 0.0005:
-                    clip_dur = probe_video_duration(ctx.ffmpeg, src_clip)
+                    clip_dur = probe_video_duration(ctx.ffmpeg, eff_src_clip)
                     if clip_dur is not None and clip_dur > 0:
                         max_trim = max(0.0, float(clip_dur) - (1.0 / max(1, ctx.fps)))
                         trim_offset_s = min(trim_offset_s, max_trim)
@@ -371,7 +541,7 @@ def assemble_progressive_master(
                 ])
                 if not _run_ffmpeg_checked(
                     [
-                        str(ctx.ffmpeg), "-y", "-i", str(src_clip),
+                        str(ctx.ffmpeg), "-y", "-i", str(eff_src_clip),
                         "-vf", ",".join(vf_filters),
                         "-frames:v", str(target_frames),
                         "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "16", "-color_range", "tv", "-pix_fmt", "yuv420p",
@@ -381,23 +551,28 @@ def assemble_progressive_master(
                     log_prefix=log_prefix,
                 ):
                     return False
+                from .seamless_chain import apply_stage3_scene_seam
+                apply_stage3_scene_seam(ctx.ffmpeg, curr_sc, prev_seam_sc, prev_seam_dst, dst_clip)
                 trim_cache[dst_clip.name] = trim_sig
             elif i == 0 or i == last_idx or (i + 1) % 4 == 0:
                 _emit_stitch_progress(5 + int(((i + 1) / total_scenes) * 70), f"Verifying cached scenes ({i + 1}/{total_scenes})", f"Scene {sid} up-to-date", i + 1, total_scenes)
+            prev_seam_sc, prev_seam_dst = curr_sc, dst_clip
             if dst_placeholder.exists():
                 try:
                     dst_placeholder.unlink()
                 except Exception:
                     pass
         else:
+            prev_seam_sc, prev_seam_dst = None, None
             placeholder_count += 1
             active_clip = dst_placeholder
-            anchor_fn = sc.get("anchor")
-            aid, anchor_path = ctx.resolve_anchor_path(anchor_fn)
-            ph_sig = f"{trim_sig}_{'anch1' if anchor_path.exists() else 'anch0'}"
+            segs = resolve_placeholder_segments(ctx, sc, curr_sc, start_frame, end_frame, sc_start)
+            seg_sig = "|".join(f"{e_f - s_f}:{(p.name if p else '0')}" for s_f, e_f, p in segs)
+            ph_sig = f"{trim_sig}_{seg_sig}"
+            max_anchor_mtime = max((p.stat().st_mtime for _, _, p in segs if p is not None and p.is_file()), default=0.0)
             needs_encode = (
                 (not dst_placeholder.exists())
-                or (anchor_path.exists() and dst_placeholder.stat().st_mtime < anchor_path.stat().st_mtime)
+                or (max_anchor_mtime > 0 and dst_placeholder.stat().st_mtime < max_anchor_mtime)
                 or (trim_cache.get(dst_placeholder.name) != ph_sig)
             )
             if not needs_encode and dst_placeholder.exists():
@@ -413,39 +588,18 @@ def assemble_progressive_master(
                         if cframes is not None and cframes != target_frames:
                             needs_encode = True
             if needs_encode:
-                _emit_stitch_progress(5 + int((i / total_scenes) * 70), f"Building placeholder {i + 1}/{total_scenes} ({sid})", f"Encoding {dst_placeholder.name}", i + 1, total_scenes)
+                img_cnt = sum(1 for _, _, p in segs if p is not None)
+                detail_msg = f"Encoding {dst_placeholder.name}" + (f" ({img_cnt} chunk anchors)" if len(segs) > 1 else "")
+                _emit_stitch_progress(5 + int((i / total_scenes) * 70), f"Building placeholder {i + 1}/{total_scenes} ({sid})", detail_msg, i + 1, total_scenes)
                 ph_scale_filters = build_stage3_scale_filters(res_str, scale_algo=scale_algo, sharpen=sharpen, preserve_aspect=True, ffmpeg_filters=ff_cfg) if ff_cfg else scale_filters
-                vf_filters = [
-                    *ph_scale_filters,
-                    f"fps={ctx.fps}",
-                    "scale=out_range=tv",
-                    "format=yuv420p",
-                    *fade_filters,
-                ]
-                if anchor_path.exists():
-                    ph_vf = ["tpad=stop_mode=clone:stop=-1", *vf_filters]
-                    cmd = [
-                        str(ctx.ffmpeg), "-nostdin", "-y",
-                        "-i", str(anchor_path),
-                        "-vf", ",".join(ph_vf),
-                        "-frames:v", str(target_frames),
-                        "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-color_range", "tv", "-pix_fmt", "yuv420p",
-                        str(dst_placeholder),
-                    ]
-                else:
-                    cmd = [
-                        str(ctx.ffmpeg), "-y", "-f", "lavfi",
-                        "-i", f"color=c=black:s={res_tag}:r={ctx.fps}",
-                        "-vf", "format=yuv420p",
-                        "-frames:v", str(target_frames),
-                        "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-color_range", "tv", "-pix_fmt", "yuv420p",
-                        str(dst_placeholder),
-                    ]
+                cmd = _build_placeholder_ffmpeg_cmd(
+                    ctx, segs, target_frames, res_tag, ph_scale_filters, timeline_end_s, raw_fade_end, dst_placeholder,
+                )
                 if not _run_ffmpeg_checked(cmd, f"placeholder {sid}", log_prefix=log_prefix):
                     return False
                 trim_cache[dst_placeholder.name] = ph_sig
 
-        concat_lines.append(f"file '{active_clip.as_posix()}'")
+        concat_lines.append(f"file '{_concat_entry_path(active_clip, ctx.trimmed_dir)}'")
 
         if ctx.generate_review_strips:
             strip_jpg = ctx.strips_dir / f"review_{sid}.jpg"

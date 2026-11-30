@@ -46,14 +46,25 @@ def _stream_file_slice(file_path: Path, wfile, start: int, length: int) -> None:
         pass
 
 
+def _perf_cache():
+    try:
+        from pipeline import perf_cache
+        return perf_cache
+    except ImportError:
+        from work.pipeline import perf_cache
+        return perf_cache
+
+
 def stream_file_with_range(handler, file_path: Path):
     """Streams a file over HTTP supporting 206 Partial Content range requests."""
-    file_size = file_path.stat().st_size
+    st = file_path.stat()
+    file_size = st.st_size
     _EXT_MIME = {".flac": "audio/flac", ".wav": "audio/wav", ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".m4a": "audio/mp4", ".aac": "audio/aac", ".mp4": "video/mp4", ".webm": "video/webm", ".webp": "image/webp"}
     mime_type = _EXT_MIME.get(file_path.suffix.lower()) or mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
     mime_type = mime_type or "application/octet-stream"
 
-    range_header = handler.headers.get("Range")
+    hdrs = getattr(handler, "headers", None) or {}
+    range_header = hdrs.get("Range")
     if range_header:
         match = re.match(r"bytes=(\d+)-(\d*)", range_header)
         if match:
@@ -74,13 +85,26 @@ def stream_file_with_range(handler, file_path: Path):
             _stream_file_slice(file_path, handler.wfile, start, length)
             return
 
+    etag = f'W/"{st.st_mtime_ns}-{file_size}"'
+    if hdrs.get("If-None-Match") == etag:
+        handler.send_response(HTTPStatus.NOT_MODIFIED)
+        handler.send_header("ETag", etag)
+        handler.send_header("Access-Control-Allow-Origin", "*")
+        handler.end_headers()
+        return
+
+    raw_qs = urlparse(getattr(handler, "path", "")).query
+    is_stamped_img = ("t=" in raw_qs) and file_path.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
+    cc = "private, max-age=3600" if is_stamped_img else "no-cache, no-store, must-revalidate"
+
     # Normal full file transfer
     handler.send_response(HTTPStatus.OK)
     handler.send_header("Content-Type", mime_type)
     handler.send_header("Content-Length", str(file_size))
     handler.send_header("Accept-Ranges", "bytes")
+    handler.send_header("ETag", etag)
     handler.send_header("Access-Control-Allow-Origin", "*")
-    handler.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+    handler.send_header("Cache-Control", cc)
     handler.end_headers()
 
     _stream_file_slice(file_path, handler.wfile, 0, file_size)
@@ -411,51 +435,60 @@ def handle_media_stream(handler, subpath: str):
             ), reverse=True)
             matched_clip = candidate_clips[0]
 
-        # 3. Auto-generate strip if missing, outdated, or frame count doesn't match scene duration
+        # 3. Auto-generate strip if missing, outdated, or legacy 5-frame strip mismatches scene duration
         needs_regen = False
         target_n = 5
         dur = 5.0
+        pcache = _perf_cache()
         if matched_clip:
-            ffprobe_bin = srv.WORKSPACE_ROOT / "tools" / "ffprobe.exe"
-            if ffprobe_bin.exists():
-                try:
-                    cmd_probe = [
-                        str(ffprobe_bin), "-v", "error",
-                        "-show_entries", "format=duration",
-                        "-of", "default=noprint_wrappers=1:nokey=1",
-                        str(matched_clip)
-                    ]
-                    dur = float(subprocess.check_output(cmd_probe).decode().strip() or 5.0)
-                except Exception:
-                    dur = 5.0
+            clip_newer = bool(strip_file and strip_file.is_file() and matched_clip.stat().st_mtime > strip_file.stat().st_mtime)
+            fast_ok = False
+            if strip_file and strip_file.is_file() and not clip_newer:
+                if pcache.strip_cache_is_valid(strip_file, matched_clip):
+                    fast_ok = True
+                else:
+                    dims = pcache.read_jpeg_dimensions(strip_file)
+                    if dims and dims[0] >= 100 and dims[1] >= 50:
+                        cur_n = max(1, round((dims[0] / max(1, dims[1])) / (16.0 / 9.0)))
+                        if cur_n != 5:
+                            pcache.strip_cache_mark(strip_file, matched_clip, True)
+                            fast_ok = True
+            if not fast_ok:
+                ffprobe_bin = srv.WORKSPACE_ROOT / "tools" / "ffprobe.exe"
+                if ffprobe_bin.exists():
+                    try:
+                        cmd_probe = [
+                            str(ffprobe_bin), "-v", "error",
+                            "-show_entries", "format=duration",
+                            "-of", "default=noprint_wrappers=1:nokey=1",
+                            str(matched_clip)
+                        ]
+                        dur = float(subprocess.check_output(cmd_probe).decode().strip() or 5.0)
+                    except Exception:
+                        dur = 5.0
 
-            # Scale thumbnail count proportionally with scene length: 1 frame per second (min 2, max 30)
-            target_n = max(2, min(30, round(dur / 1.0)))
-
-            if not strip_file or not strip_file.exists():
-                needs_regen = True
-            elif matched_clip.stat().st_mtime > strip_file.stat().st_mtime:
-                needs_regen = True
-            elif ffprobe_bin.exists():
-                # Re-generate legacy 5-frame strips to match exact scene duration
-                try:
-                    cmd_dim = [
-                        str(ffprobe_bin), "-v", "error",
-                        "-show_entries", "stream=width,height",
-                        "-of", "csv=p=0",
-                        str(strip_file)
-                    ]
-                    dim_str = subprocess.check_output(cmd_dim).decode().strip()
-                    if dim_str:
-                        dim_parts = dim_str.split(",")
-                        if len(dim_parts) == 2 and dim_parts[0].isdigit() and dim_parts[1].isdigit():
-                            w, h = int(dim_parts[0]), int(dim_parts[1])
-                            if w >= 100 and h >= 50:
-                                cur_n = max(1, round((w / max(1, h)) / (16.0 / 9.0)))
-                                if cur_n != target_n:
+                target_n = max(2, min(30, round(dur / 1.0)))
+                if not strip_file or not strip_file.exists() or clip_newer:
+                    needs_regen = True
+                else:
+                    dims = pcache.read_jpeg_dimensions(strip_file)
+                    if dims and dims[0] >= 100 and dims[1] >= 50:
+                        cur_n = max(1, round((dims[0] / max(1, dims[1])) / (16.0 / 9.0)))
+                        if cur_n != target_n:
+                            needs_regen = True
+                        else:
+                            pcache.strip_cache_mark(strip_file, matched_clip, True)
+                    elif ffprobe_bin.exists():
+                        try:
+                            cmd_dim = [str(ffprobe_bin), "-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", str(strip_file)]
+                            dim_str = subprocess.check_output(cmd_dim).decode().strip()
+                            dim_parts = dim_str.split(",") if dim_str else []
+                            if len(dim_parts) == 2 and dim_parts[0].isdigit() and dim_parts[1].isdigit():
+                                w, h = int(dim_parts[0]), int(dim_parts[1])
+                                if w >= 100 and h >= 50 and max(1, round((w / max(1, h)) / (16.0 / 9.0))) != target_n:
                                     needs_regen = True
-                except Exception:
-                    pass
+                        except Exception:
+                            pass
 
         if needs_regen and matched_clip:
             ffmpeg_bin = srv.WORKSPACE_ROOT / "tools" / "ffmpeg.exe"
@@ -471,11 +504,21 @@ def handle_media_stream(handler, subpath: str):
                     subprocess.run(cmd, capture_output=True, timeout=10)
                     if out_cand.exists():
                         strip_file = out_cand
+                        pcache.strip_cache_mark(strip_file, matched_clip, True)
                 except Exception as e:
                     print(f"[Strip Regen Error] {e}")
 
         if strip_file and strip_file.exists():
             target_file = strip_file
+    elif category == "renders" and len(parts) >= 3:
+        rel_parts = [pt for pt in parts[2:] if pt]
+        if any(pt in ("..", ".") for pt in rel_parts):
+            handler.send_error_json("Forbidden path traversal", status=HTTPStatus.FORBIDDEN)
+            return
+        if rel_parts:
+            cand = resolve_path_under_dir(pdirs_media["renders"], "/".join(rel_parts))
+            if cand is not None and cand.is_file():
+                target_file = cand
 
     if target_file is None or not target_file.is_file():
         handler.send_error_json(f"File not found: {subpath}", status=HTTPStatus.NOT_FOUND)
@@ -487,3 +530,80 @@ def handle_media_stream(handler, subpath: str):
         return
 
     stream_file_with_range(handler, target_file)
+
+
+def handle_static_file(handler, srv, raw_path: str) -> None:
+    """Serves static HTML/CSS/JS/help assets safely from `srv.STATIC_DIR`."""
+    import mimetypes
+    from http import HTTPStatus
+
+    rel_path = raw_path.strip("/")
+    if not rel_path or rel_path == "index.html":
+        file_path = srv.STATIC_DIR / "index.html"
+    else:
+        file_path = (srv.STATIC_DIR / rel_path).resolve()
+
+    try:
+        file_path.relative_to(srv.STATIC_DIR)
+    except ValueError:
+        handler.send_error_json("Access denied", status=HTTPStatus.FORBIDDEN)
+        return
+
+    if not file_path.is_file():
+        handler.send_error_json("Asset not found", status=HTTPStatus.NOT_FOUND)
+        return
+
+    mime_type, _ = mimetypes.guess_type(str(file_path))
+    mime_type = mime_type or "text/plain"
+    if file_path.suffix in (".html", ".css", ".js"):
+        mime_type += "; charset=utf-8"
+
+    st = file_path.stat()
+    etag = f'W/"{st.st_mtime_ns}-{st.st_size}"'
+    hdrs = getattr(handler, "headers", None) or {}
+    if hdrs.get("If-None-Match") == etag:
+        handler.send_response(HTTPStatus.NOT_MODIFIED)
+        handler.send_header("ETag", etag)
+        handler.send_header("Access-Control-Allow-Origin", "*")
+        handler.end_headers()
+        return
+
+    raw_qs = urlparse(getattr(handler, "path", "")).query
+    is_versioned_asset = ("v=" in raw_qs) and file_path.suffix.lower() in (".css", ".js")
+    cc = "public, max-age=3600" if is_versioned_asset else "no-cache, must-revalidate"
+
+    data = file_path.read_bytes()
+    handler.send_response(HTTPStatus.OK)
+    handler.send_header("Content-Type", mime_type)
+    handler.send_header("Content-Length", str(len(data)))
+    handler.send_header("ETag", etag)
+    handler.send_header("Cache-Control", cc)
+    handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.end_headers()
+    handler.wfile.write(data)
+
+
+def handle_get_waveform(handler, srv, slug: str, config_name: str | None = None) -> None:
+    """Returns compact cached audio waveform peaks JSON for instant timeline drawing."""
+    from http import HTTPStatus
+    try:
+        from server_security import resolve_config_in_project_safe
+    except ImportError:
+        try:
+            from work.ui.server_security import resolve_config_in_project_safe
+        except ImportError:
+            from ui.server_security import resolve_config_in_project_safe
+
+    proj_dir = resolve_project_dir_safe(srv.PROJECTS_DIR, slug)
+    if proj_dir is None or not proj_dir.is_dir():
+        handler.send_error_json(f"Project '{slug}' not found", status=HTTPStatus.NOT_FOUND)
+        return
+    cfg_file = resolve_config_in_project_safe(proj_dir, config_name=config_name)
+    cfg_data = {}
+    if cfg_file and cfg_file.is_file():
+        try:
+            cfg_data = json.loads(cfg_file.read_text(encoding="utf-8"))
+        except Exception:
+            cfg_data = {}
+    payload = _perf_cache().compute_audio_waveform_peaks(proj_dir, cfg_data, srv.WORKSPACE_ROOT)
+    handler.send_json(payload)

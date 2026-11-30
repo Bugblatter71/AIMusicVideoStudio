@@ -7,7 +7,7 @@ from pathlib import Path
 from .context import ProjectContext
 from .media_utils import WORKSPACE_ROOT
 from .prompts import extract_anchor_id
-from .stage1_anchors import import_anchors_from_dir, match_anchor_id, run_stage1_anchors
+from .stage1_anchors import collect_missing_scene_anchors, import_anchors_from_dir, match_anchor_id, run_stage1_anchors
 from .stage2_scenes import _scene_id_matches, run_stage2_scenes
 from .stage3_master import run_stage3_assemble_master
 from .wgp_bridge import LazyWgpSession, SessionRouter, write_engine_status
@@ -137,6 +137,7 @@ def parse_cli_and_config(argv: list[str]):
     cli_skip_anchors: bool = False
     cli_backend: str = ""
     cli_upscale_backend: str = ""
+    cli_from_chunk: str = ""
     other_tokens: list[str] = []
 
     i = 0
@@ -204,6 +205,10 @@ def parse_cli_and_config(argv: list[str]):
             cli_upscale_backend = argv[i + 1]; i += 2; continue
         if tok.lower().startswith("--upscale-backend="):
             cli_upscale_backend = tok.split("=", 1)[1]; i += 1; continue
+        if tok in ("--from-chunk", "--chunk") and i + 1 < len(argv):
+            cli_from_chunk = argv[i + 1].strip(); i += 2; continue
+        if tok.lower().startswith("--from-chunk=") or tok.lower().startswith("--chunk="):
+            cli_from_chunk = tok.split("=", 1)[1].strip(); i += 1; continue
         if tok.lower().endswith(".json") and json_arg is None:
             json_arg = tok
             i += 1
@@ -238,6 +243,8 @@ def parse_cli_and_config(argv: list[str]):
     ctx = ProjectContext(json_path, profiles_path=Path(cli_profiles) if cli_profiles else None)
     ctx.cli_backend = cli_backend
     ctx.cli_upscale_backend = cli_upscale_backend
+    if cli_from_chunk:
+        ctx.start_chunk_id = cli_from_chunk
     if cli_renderer is not None:
         ctx.default_anchor_renderer = str(cli_renderer).strip()
     if cli_video_renderer is not None:
@@ -611,9 +618,15 @@ def main():
                 run_character_ref_generation(ctx, lazy_session, cr_tok, dummy_render=dummy_render)
 
         if skip_anchors or (force_scenes and not stage1_force) or (char_ref_tokens and not stage1_force):
-            if not char_ref_tokens:
-                print("\n[Anchors] Skipping Stage 1 anchor checks (single-scene render mode).", flush=True)
-            regen_anchors = set(imported_anchors)
+            missing_req = collect_missing_scene_anchors(ctx, force_scenes) if not (anchors_only or char_ref_tokens) else []
+            if missing_req:
+                print(f"\n[Anchors] Auto-generating {len(missing_req)} missing Stage 1 anchor(s) required for scene render: {', '.join(missing_req)}", flush=True)
+                regen_anchors = run_stage1_anchors(ctx, lazy_session, state, missing_req, dummy_render=dummy_render, emit_queue_tags=False).union(imported_anchors)
+                print("[ANCHORS_UPDATED]", flush=True)
+            else:
+                if not char_ref_tokens:
+                    print("\n[Anchors] Skipping Stage 1 anchor checks (single-scene render mode).", flush=True)
+                regen_anchors = set(imported_anchors)
         else:
             regen_anchors = run_stage1_anchors(ctx, lazy_session, state, stage1_force, dummy_render=dummy_render).union(imported_anchors)
 

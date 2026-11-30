@@ -247,6 +247,10 @@ def compute_project_task_hashes(
                         base_payload["msr_rmbg"] = resolve_msr_remove_bg_flag(ctx, sc, vrspec, subj_only)
                     if ltx_refs:
                         base_payload["refs"] = [(p.name, _file_sha256(p)) for p in ltx_refs]
+            from .seamless_chain import compute_scene_chain_hash_extras
+            chain_extra = compute_scene_chain_hash_extras(ctx, sc, vrspec)
+            if chain_extra:
+                base_payload["chain"] = chain_extra
             t_payload = dict(base_payload, stem=stem_key)
             t_hash = _sha256(t_payload)
             t_payload_leg = dict(t_payload, start=start, end=end)

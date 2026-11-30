@@ -14,28 +14,32 @@ async function loadProjectAudio() {
   }
 
   if (!audioFile) {
-    state.audioBuffer = null;
-    state.audioDuration = pcfg.total_duration || 60;
-    redrawTimeline();
-    return;
+    state.audioBuffer = null; state.waveformPeaks = null;
+    state.audioDuration = pcfg.total_duration || 60; redrawTimeline(); return;
   }
-
-  const audioUrl = `/media/${state.currentSlug}/audio/${encodeURIComponent(audioFile)}`;
-  audioEl.src = audioUrl;
-
+  const reqSlug = state.currentSlug, audioUrl = `/media/${reqSlug}/audio/${encodeURIComponent(audioFile)}`;
+  audioEl.src = audioUrl; state.audioBuffer = null; state.waveformPeaks = null;
   try {
-    if (!state.audioContext) {
-      state.audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    const cfgQ = state.currentConfigFile ? `?config=${encodeURIComponent(state.currentConfigFile)}` : "";
+    const wfRes = await fetch(`/api/project/${encodeURIComponent(reqSlug)}/waveform${cfgQ}`);
+    if (wfRes.ok) {
+      const wf = await wfRes.json();
+      if (state.currentSlug !== reqSlug) return;
+      if (Array.isArray(wf?.peaks) && wf.peaks.length > 0) {
+        state.waveformPeaks = wf.peaks;
+        if (wf.duration > 0) state.audioDuration = wf.duration;
+        redrawTimeline(); return;
+      }
     }
-    const res = await fetch(audioUrl);
-    const arrayBuffer = await res.arrayBuffer();
-    state.audioBuffer = await state.audioContext.decodeAudioData(arrayBuffer);
+    if (!state.audioContext) state.audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    const res = await fetch(audioUrl), ab = await res.arrayBuffer();
+    state.audioBuffer = await state.audioContext.decodeAudioData(ab);
+    if (state.currentSlug !== reqSlug) return;
     state.audioDuration = state.audioBuffer.duration;
   } catch (e) {
     console.warn("Could not decode audio waveform via Web Audio API, using metadata duration:", e);
     state.audioDuration = pcfg.total_duration || 60;
   }
-
   redrawTimeline();
 }
 
@@ -325,31 +329,25 @@ function redrawTimeline() {
   const waveHeight = 56;
   const waveMid = waveTop + waveHeight / 2;
 
-  if (state.audioBuffer) {
-    const rawData = state.audioBuffer.getChannelData(0);
-    const step = Math.ceil(rawData.length / width);
-    ctx.strokeStyle = "#0284c7";
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-
+  if (state.waveformPeaks && state.waveformPeaks.length > 0) {
+    const peaks = state.waveformPeaks, n = peaks.length;
+    ctx.strokeStyle = "#0284c7"; ctx.lineWidth = 1; ctx.beginPath();
     for (let i = 0; i < width; i++) {
-      let min = 1.0;
-      let max = -1.0;
-      for (let j = 0; j < step; j++) {
-        const datum = rawData[i * step + j];
-        if (datum < min) min = datum;
-        if (datum > max) max = datum;
-      }
-      ctx.moveTo(i, waveMid + min * (waveHeight / 2));
-      ctx.lineTo(i, waveMid + max * (waveHeight / 2));
+      const pk = peaks[Math.min(n - 1, Math.floor((i / Math.max(1, width)) * n))];
+      ctx.moveTo(i, waveMid + pk[0] * (waveHeight / 2)); ctx.lineTo(i, waveMid + pk[1] * (waveHeight / 2));
+    }
+    ctx.stroke();
+  } else if (state.audioBuffer) {
+    const rawData = state.audioBuffer.getChannelData(0), step = Math.ceil(rawData.length / width);
+    ctx.strokeStyle = "#0284c7"; ctx.lineWidth = 1; ctx.beginPath();
+    for (let i = 0; i < width; i++) {
+      let min = 1.0, max = -1.0;
+      for (let j = 0; j < step; j++) { const d = rawData[i * step + j]; if (d < min) min = d; if (d > max) max = d; }
+      ctx.moveTo(i, waveMid + min * (waveHeight / 2)); ctx.lineTo(i, waveMid + max * (waveHeight / 2));
     }
     ctx.stroke();
   } else {
-    ctx.strokeStyle = "rgba(56, 189, 248, 0.2)";
-    ctx.beginPath();
-    ctx.moveTo(0, waveMid);
-    ctx.lineTo(width, waveMid);
-    ctx.stroke();
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.2)"; ctx.beginPath(); ctx.moveTo(0, waveMid); ctx.lineTo(width, waveMid); ctx.stroke();
   }
 
   // Draw Scene Blocks Track (Height dynamically scales with zoom)
@@ -426,31 +424,24 @@ function redrawTimeline() {
       }
     }
 
-    // 2. If strip not drawn (or video not rendered): Tile Anchor Image below header bar
+    // 2. If strip not drawn (or video not rendered): Tile Scene & Chunk Start Anchors below header
     if (!stripDrawn) {
-      const aid = extractAnchorId(sc.anchor);
-      const diskInfo = diskAnchors[sc.anchor] || (aid ? diskAnchors[aid] : null);
-      if (diskInfo) {
-        const anchorMtime = diskInfo?.mtime || "";
-        const anchorUrl = `/media/${state.currentSlug}/anchor/${encodeURIComponent(diskInfo.filename || sc.anchor)}${anchorMtime ? `?t=${anchorMtime}` : ""}`;
-        const anchorImg = getCanvasImage(anchorUrl);
-        if (anchorImg && !anchorImg.failed && anchorImg.complete && anchorImg.naturalWidth > 0) {
-          ctx.save();
-          ctx.beginPath();
-          ctx.rect(sx, thumbTop, sw, trackHeight);
-          ctx.clip();
-
-          const thumbW = Math.max(20, trackHeight * (16 / 9));
-          const numThumbs = Math.ceil(sw / thumbW);
-          for (let i = 0; i < numThumbs; i++) {
-            const curX = sx + i * thumbW;
-            ctx.drawImage(anchorImg, curX, thumbTop, thumbW, trackHeight);
-            if (i > 0) {
-              ctx.strokeStyle = "rgba(0, 0, 0, 0.45)"; ctx.lineWidth = 1;
-              ctx.beginPath(); ctx.moveTo(curX, thumbTop); ctx.lineTo(curX, thumbTop + trackHeight); ctx.stroke();
-            }
+      const handled = window.drawScenePlaceholderStrip?.(
+        ctx, sc, sx, sw, thumbTop, trackHeight, diskAnchors, getCanvasImage, extractAnchorId, state.currentSlug
+      );
+      if (!handled) {
+        const aid = extractAnchorId(sc.anchor);
+        const diskInfo = diskAnchors[sc.anchor] || (aid ? diskAnchors[aid] : null);
+        if (diskInfo) {
+          const anchorMtime = diskInfo?.mtime || "";
+          const anchorUrl = `/media/${state.currentSlug}/anchor/${encodeURIComponent(diskInfo.filename || sc.anchor)}${anchorMtime ? `?t=${anchorMtime}` : ""}`;
+          const anchorImg = getCanvasImage(anchorUrl);
+          if (anchorImg && !anchorImg.failed && anchorImg.complete && anchorImg.naturalWidth > 0) {
+            ctx.save(); ctx.beginPath(); ctx.rect(sx, thumbTop, sw, trackHeight); ctx.clip();
+            const thumbW = Math.max(20, trackHeight * (16 / 9)), numThumbs = Math.ceil(sw / thumbW);
+            for (let i = 0; i < numThumbs; i++) { const curX = sx + i * thumbW; ctx.drawImage(anchorImg, curX, thumbTop, thumbW, trackHeight); }
+            ctx.restore();
           }
-          ctx.restore();
         }
       }
     }
@@ -518,6 +509,7 @@ function redrawTimeline() {
       timelineLoopBtns.push({ idx, x: lx, y: ly, w: 16, h: 14 });
     }
 
+    window.drawSceneChunkTicks?.(ctx, sc, sx, sw, trackTop, blockHeight);
     // Outline Border
     let borderCol = "rgba(255, 255, 255, 0.25)";
     if (isSelected) borderCol = "#38bdf8";

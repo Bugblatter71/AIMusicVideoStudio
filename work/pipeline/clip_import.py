@@ -269,7 +269,7 @@ def import_video_clip_as_take(
             a_p = Path(ctx.resolve_anchor_path(sc.get("anchor", ""))[1])
             au_p = ctx.project_dir / "audio" / "master.wav"
             dummy_task = ctx.make_video_task(out_name, sc.get("prompt", ""), actual_frames, int(sc.get("seed") or 1000), a_p, au_p, vrspec, sc=sc, pass_num=target_pass, resolution=res_str)
-            state.setdefault("task_settings", {})[out_name] = render_settings_of(dummy_task)
+            state.setdefault("task_settings", {})[out_name] = render_settings_of(dummy_task, base_dir=ctx.project_dir)
             state.setdefault("settings_store", {})[out_name] = dict(state["task_settings"][out_name])
         except Exception:
             pass

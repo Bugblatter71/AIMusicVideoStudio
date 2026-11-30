@@ -33,6 +33,9 @@ if (!window.state) {
     "js/clip_import.js",
     "js/scene_duplicate.js",
     "js/split_resizer.js",
+    "js/help_content_workflow.js",
+    "js/help_content_subwindows.js",
+    "js/help_studio.js",
   ];
   scripts.forEach((src) => {
     const el = document.createElement("script");

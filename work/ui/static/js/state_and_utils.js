@@ -49,9 +49,9 @@ window.addEventListener("DOMContentLoaded", async () => {
   setupCanvasEvents();
   initMarkerModalEvents();
   initMediaSyncEvents();
-  await loadModelProfiles();
-  await loadProjects();
   initLogStream();
+  window._modelsReadyPromise = loadModelProfiles();
+  await loadProjects();
 
   // Manual refresh button
   document.getElementById("btnRefreshProject")?.addEventListener("click", () => {
@@ -311,7 +311,7 @@ async function loadProjects() {
 
 async function selectProject(slug, configFile = null) {
   const loadSeq = (state._projectLoadSeq = (state._projectLoadSeq || 0) + 1);
-  Object.assign(state, { currentSlug: slug, currentConfigFile: configFile, renderQueue: [], doneQueue: [], _doneQueueSlug: slug });
+  Object.assign(state, { currentSlug: slug, currentConfigFile: configFile, renderQueue: [], doneQueue: [], _doneQueueSlug: slug, audioBuffer: null, waveformPeaks: null });
   state.sseTaskStatuses?.clear?.();
   window.renderQueueUI?.();
   _saveLastOpenedProject(slug, configFile);
@@ -319,20 +319,25 @@ async function selectProject(slug, configFile = null) {
   if (selEl && configFile) selEl.value = `${slug}:::${configFile}`;
   const q = configFile ? `?config=${encodeURIComponent(configFile)}` : "";
   try {
-    const res = await fetch(`/api/project/${slug}${q}`), json = await res.json();
+    const projFetch = fetch(`/api/project/${slug}${q}`).then((r) => r.json());
+    const queuePromise = typeof loadProjectQueue === "function" ? loadProjectQueue(slug) : Promise.resolve();
+    const charsPromise = window.loadProjectCharacters ? window.loadProjectCharacters(slug) : Promise.resolve();
+    const [json] = await Promise.all([projFetch, window._modelsReadyPromise || Promise.resolve(), charsPromise]);
     if (state.currentSlug !== slug || state._projectLoadSeq !== loadSeq) return;
     state.projectData = json.data; state.assets = json.assets; state.currentConfigFile = json.config_file;
+    if (state.charactersData) state.projectData.characters = state.charactersData;
     _saveLastOpenedProject(slug, json.config_file);
     if (selEl && json.config_file) selEl.value = `${slug}:::${json.config_file}`;
     window.initProjectHistory?.();
     updateProjectSettingsUI(); updateAnchorStudioUI(); updateInspectorAnchorsDropdown(); updateInspectorStemsDropdown();
+    if (state.renderQueue?.length) window.renderQueueUI?.();
     if (state.projectData?.project?.total_duration) {
       state.audioDuration = state.projectData.project.total_duration;
       updatePlayheadVisual(0, false); redrawTimeline();
     }
-    await loadProjectAudio();
-    if (state.currentSlug !== slug || state._projectLoadSeq !== loadSeq) return;
-    updateMasterVideoUI(); loadProjectQueue(slug); window.loadProjectCharacters?.(slug);
+    if (typeof loadProjectAudio === "function") loadProjectAudio();
+    updateMasterVideoUI();
+    void queuePromise;
     window.dispatchEvent(new CustomEvent("projectLoaded", { detail: { slug } }));
     state._projectLoadedSeq = loadSeq;
     showToast(`Loaded: ${state.projectData.project?.name || slug} (${state.currentConfigFile})`);
@@ -491,6 +496,10 @@ function estimatePassRenderTime(frames, {
 
 function estimateSceneRenderInfo(sc, _skipSplitCalc = false) {
   if (!sc) return null;
+  if (!sc._skipChunks && Array.isArray(sc.chunks) && sc.chunks.length >= 2 && typeof window.estimateChunkedSceneRenderInfo === "function") {
+    const chunkedEst = window.estimateChunkedSceneRenderInfo(sc, (subSc) => estimateSceneRenderInfo(subSc, true));
+    if (chunkedEst) return chunkedEst;
+  }
   const vs = state.projectData?.video_settings || {};
   const proj = state.projectData?.project || {};
   const models = state.projectData?.models || {};

@@ -84,7 +84,7 @@ function reconcileQueueStatuses(queue, st, engStatus, isRunning) {
     queue.forEach((t) => {
       if (fn && (t.filename === fn || t.output_filename === fn || t.output_filename === stem)) {
         t.status = "rendering";
-        ["pct", "step", "phase", "raw_phase", "total_steps", "window_index", "window_count", "window_pct"].forEach((k) => { if (es[k] !== undefined) t[k] = es[k]; });
+        ["pct", "step", "phase", "raw_phase", "total_steps", "window_index", "window_count", "window_pct", "reason", "active_chunk"].forEach((k) => { if (es[k] !== undefined) t[k] = es[k]; });
       }
     });
   });
@@ -102,7 +102,7 @@ function reconcileQueueStatuses(queue, st, engStatus, isRunning) {
       t.status = "rendering";
       t.pct = (sse.pct != null || t.pct != null) ? Math.max(Number(t.pct) || 0, Number(sse.pct) || 0) : (sse.pct === null ? null : t.pct);
       t.step = (sse.step != null || t.step != null) ? Math.max(Number(t.step) || 0, Number(sse.step) || 0) : (sse.step === null ? null : t.step);
-      ["phase", "raw_phase", "total_steps", "window_index", "window_count", "window_pct"].forEach((k) => { if (sse[k] !== undefined) t[k] = sse[k]; });
+      ["phase", "raw_phase", "total_steps", "window_index", "window_count", "window_pct", "reason", "active_chunk"].forEach((k) => { if (sse[k] !== undefined) t[k] = sse[k]; });
     }
     if (!isRunning && t.status === "rendering") { t.status = t.needs_render === false ? "skipped" : "queued"; _clearTransientRenderMeta(t); }
   });
@@ -168,13 +168,12 @@ function renderQueueEngineCell(t) {
       <span style="display:inline-block;padding:2px 6px;border-radius:4px;font-size:10px;font-weight:600;background:${meta.bg};color:${meta.color};border:1px solid ${curOvr ? "rgba(245,158,11,0.5)" : "rgba(255,255,255,0.08)"};" title="${curOvr ? "Queue override" : "Inherited default"}">${meta.label}</span>
     </td>`;
   }
-  const cls = curOvr ? "queue-engine-select is-override" : "queue-engine-select";
+  const isAnc = t.stage === "anchor", cls = curOvr ? "queue-engine-select is-override" : "queue-engine-select";
   return `<td style="padding:4px 8px;width:118px;white-space:nowrap;">
     <select class="${cls}" data-id="${targetId}" title="${curOvr ? "Per-pass queue override active (independent of scene setting)" : `Inheriting ${defMeta.short} from scene/project`}">
       <option value="" ${!curOvr ? "selected" : ""}>Auto (${defMeta.short})</option>
       <option value="local" ${curOvr === "local" ? "selected" : ""}>🖥️ Local GPU</option>
-      <option value="fal" ${curOvr === "fal" ? "selected" : ""}>☁️ fal.ai</option>
-      <option value="minimax" ${curOvr === "minimax" ? "selected" : ""}>🎥 MiniMax</option>
+      <option value="fal" ${curOvr === "fal" ? "selected" : ""}>☁️ fal.ai</option>${isAnc ? "" : `<option value="minimax" ${curOvr === "minimax" ? "selected" : ""}>🎥 MiniMax</option>`}
     </select>
   </td>`;
 }
@@ -200,7 +199,7 @@ function handleMultiEngineSSEEvent(tag, payload) {
       key: jk, backend: b, stem, running: true, draining: !getEnabledEnginesMap()[b],
       filename: fn, started_at: payload.started_at || Date.now() / 1000,
       phase: "starting", raw_phase: `Starting on ${window.ENGINE_META[b].short}...`,
-      pct: b === "local" ? 0 : null, window_pct: b === "local" ? 0 : null,
+      pct: b === "local" ? 0 : null, window_pct: b === "local" ? 0 : null, reason: payload.reason || "", active_chunk: payload.active_chunk || null,
       step: null, total_steps: null, window_index: payload.window_index, window_count: payload.window_count,
     };
     jobs.set(jk, entry);
@@ -220,6 +219,7 @@ function handleMultiEngineSSEEvent(tag, payload) {
       total_steps: payload.total_steps !== undefined ? payload.total_steps : prev.total_steps,
       window_index: payload.window_index ?? prev.window_index,
       window_count: payload.window_count ?? prev.window_count,
+      reason: payload.reason || prev.reason || "", active_chunk: payload.active_chunk || prev.active_chunk || null,
     };
     if (entry.filename) jobs.set(effJk, entry);
     state.engineLive[b] = entry;
@@ -342,6 +342,7 @@ function syncMultiEngineStatusUI(json) {
           total_steps: fSt.total_steps || cur.total_steps,
           window_index: fSt.window_index || cur.window_index,
           window_count: fSt.window_count || cur.window_count,
+          reason: fSt.reason || cur.reason || "", active_chunk: fSt.active_chunk || cur.active_chunk || null,
         };
         jobs.set(jk, entry);
         if (idx === 0) state.engineLive[b] = entry;
@@ -423,7 +424,7 @@ function renderMultiEngineActiveLanes() {
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;font-size:11px;">
         <div style="display:flex;align-items:center;gap:6px;min-width:0;">
           <span style="background:${meta.bg};color:${meta.color};padding:1px 6px;border-radius:4px;font-weight:600;white-space:nowrap;">${meta.label}</span>
-          <span style="font-family:monospace;color:var(--text-main);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escFn}">${escFn || "Starting..."}</span>
+          <span style="font-family:monospace;color:var(--text-main);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escFn}">${escFn || "Starting..."}</span>${window.renderLaneChunkBadge ? window.renderLaneChunkBadge(slot) : ""}
           ${drainTag}
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
@@ -709,7 +710,7 @@ window.handleCompletedAssetSSE = function (tag, rawText) {
     return window.state.doneQueue;
   }
 
-  const _FILL_DONE_KEYS = ["elapsed", "duration", "fal_endpoint", "resolution", "take_id", "take_number", "scene_id", "pass", "model_type", "backend"];
+  const _FILL_DONE_KEYS = ["stage", "anchor_id", "seed", "frames", "take_index", "take_total", "elapsed", "duration", "fal_endpoint", "resolution", "take_id", "take_number", "scene_id", "pass", "model_type", "backend", "chunk_count", "chunks_progress", "continue_from"];
 
   function _doneMatchDistance(ex, rec) {
     if (!ex || ex.output_filename !== rec.output_filename) return null;
@@ -720,7 +721,8 @@ window.handleCompletedAssetSSE = function (tag, rawText) {
       const tTake = ex.take_id ? exT : recT, tShadow = ex.take_id ? recT : exT;
       return (tShadow - tTake >= -5 && tShadow - tTake <= 60) ? Math.abs(tShadow - tTake) : null;
     }
-    return Math.abs(exT - recT) <= 5 ? Math.abs(exT - recT) : null;
+    const maxGap = (ex.stage === "anchor" || rec.stage === "anchor") ? 60 : 5;
+    return Math.abs(exT - recT) <= maxGap ? Math.abs(exT - recT) : null;
   }
 
   function _mergeOneDone(list, rawItem) {
@@ -729,11 +731,13 @@ window.handleCompletedAssetSSE = function (tag, rawText) {
     if (!outFn) return;
     const comp = rawItem.completed_at !== undefined && rawItem.completed_at !== null ? Number(rawItem.completed_at) : null;
     if (comp === null || isNaN(comp) || comp <= 0) return;
+    const fnStr = rawItem.filename || `${outFn}.mp4`;
     const rec = {
       ...rawItem,
+      ...(rawItem.stage || !/\.(jpg|jpeg|png|webp)$/i.test(fnStr) ? {} : { stage: "anchor", frames: rawItem.frames || 1 }),
       id: rawItem.id || outFn,
       output_filename: outFn,
-      filename: rawItem.filename || `${outFn}.mp4`,
+      filename: fnStr,
       status: "completed",
       needs_render: false,
       completed_at: comp,
@@ -793,6 +797,7 @@ window.handleCompletedAssetSSE = function (tag, rawText) {
     base._fromSse = true;
     base.status = "completed";
     base.needs_render = false;
+    if (Array.isArray(base.chunks_progress) && base.chunks_progress.length > 1) base.chunks_progress = base.chunks_progress.map((c) => ({ ...c, status: "rendered" }));
     _mergeOneDone(store, base);
     return store;
   };
@@ -824,12 +829,12 @@ window.handleCompletedAssetSSE = function (tag, rawText) {
     const curSlug = String(window.state.currentSlug || "").trim();
     const respSlug = String(data.slug || expectedSlug || "").trim();
     if (respSlug && curSlug && respSlug !== curSlug) return;
-    if (!window.state._renderQueueSlug || window.state._renderQueueSlug === curSlug) {
-      window.preserveDoneQueueItems(window.state.renderQueue);
-    }
     const store = _ensureDoneStore();
     if (Array.isArray(data.done_queue)) {
       data.done_queue.forEach((d) => _mergeOneDone(store, d));
+    }
+    if (!window.state._renderQueueSlug || window.state._renderQueueSlug === curSlug) {
+      window.preserveDoneQueueItems(window.state.renderQueue);
     }
     if (Array.isArray(data.queue)) {
       if (window.state._renderQueueSlug !== curSlug) window.state.queueSort = null;

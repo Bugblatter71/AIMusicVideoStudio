@@ -260,6 +260,12 @@
       tbResSel.value = getDefaultAnchorRes();
     }
 
+    if (!document.getElementById("tab-anchors")?.classList?.contains("active")) {
+      if (container.innerHTML) container.innerHTML = "";
+      renderBanner();
+      return;
+    }
+
     if (entries.length === 0) {
       container.innerHTML = `<div style="grid-column:1/-1;padding:32px;text-align:center;color:var(--text-muted);border:1px dashed var(--border-color);border-radius:8px;">No anchors yet — click <strong>+ New Anchor</strong> or pick a scene from <strong>✨ New from Scene</strong> to create and generate anchor frames.</div>`;
     }
@@ -288,7 +294,7 @@
       card.innerHTML = `
         <div class="anchor-thumb">
           <div class="anchor-thumb-imgwrap" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;">
-            <img src="/media/${encSlug}/anchor/${encodeURIComponent(resolvedName || aid)}${anchorMtime ? `?t=${anchorMtime}` : ""}" alt="${safeName}" loading="lazy">
+            <img src="/media/${encSlug}/anchor/${encodeURIComponent(resolvedName || aid)}${anchorMtime ? `?t=${anchorMtime}` : ""}" alt="${safeName}" loading="lazy" decoding="async">
           </div>
           <span class="anchor-status-pill" style="${statusCss}">${statusTxt}</span>
           <span class="anchor-drop-hint">Drop image file to replace</span>

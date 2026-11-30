@@ -32,6 +32,45 @@ def match_anchor_id(token: str, filename: str) -> bool:
     )
 
 
+def collect_missing_scene_anchors(ctx: ProjectContext, force_scenes: list[str] | None = None) -> list[str]:
+    """Returns missing Stage 1 anchor IDs required by targeted scenes (including per-chunk anchors)."""
+    from .stage2_hashes import match_scene_pass
+
+    generatable: dict[str, dict] = {}
+    for sp in ctx.anchors:
+        aid, _ = ctx.resolve_anchor_path(sp)
+        if aid and str(sp.get("prompt") or "").strip():
+            generatable[aid.upper()] = sp
+
+    if not generatable:
+        return []
+
+    has_filter = bool(force_scenes) and not any(
+        str(x).strip().upper() in ("ALL", "ALL-SCENES") for x in (force_scenes or [])
+    )
+    missing: list[str] = []
+    seen: set[str] = set()
+    for sc in ctx.scenes:
+        sid = str(sc.get("id") or "").strip()
+        if has_filter and not (match_scene_pass(force_scenes or [], sid, 1) or match_scene_pass(force_scenes or [], sid, 2)):
+            continue
+        refs = [sc.get("anchor"), sc.get("anchor_end")]
+        for ch in sc.get("chunks") or []:
+            if isinstance(ch, dict):
+                refs.extend([ch.get("anchor"), ch.get("anchor_end")])
+        for raw_ref in refs:
+            if not raw_ref or not str(raw_ref).strip():
+                continue
+            aid, target_file = ctx.resolve_anchor_path(raw_ref)
+            aid_u = aid.upper()
+            if aid_u in seen or aid_u not in generatable:
+                continue
+            if not (target_file.is_file() and target_file.stat().st_size > 0):
+                seen.add(aid_u)
+                missing.append(aid)
+    return missing
+
+
 def compile_anchor_prompt_and_refs(
     ctx: ProjectContext, sp: dict, rspec: dict
 ) -> tuple[str, str, list[str]]:
@@ -137,6 +176,7 @@ def run_stage1_anchors(
     force_anchors: list[str],
     sync_only: bool = False,
     dummy_render: bool = False,
+    emit_queue_tags: bool = True,
 ) -> set[str]:
     def_rid = str(ctx.default_anchor_renderer)
     def_model = (ctx.anchor_renderers.get(def_rid) or ctx.fal_anchor_renderers.get(def_rid) or {}).get("model_type", "qwen_image_21_turbo_7B")
@@ -175,8 +215,9 @@ def run_stage1_anchors(
             "prompt": raw_expanded,
             "resolution": res_val,
         }
-        if resolved_refs:
-            hash_payload["refs"] = resolved_refs
+        rel_refs = to_proj_rel_paths(ctx.project_dir, resolved_refs)
+        if rel_refs:
+            hash_payload["refs"] = rel_refs
         if str(neg_val or "").strip():
             hash_payload["neg_prompt"] = str(neg_val).strip()
         if model_type != "qwen_image_21_turbo_7B":
@@ -193,9 +234,9 @@ def run_stage1_anchors(
         cur_file_hash = _file_sha256(target_file) if file_exists else "missing"
         prev_file_hash = anchor_file_hashes.get(aid)
 
-        if sync_only and file_exists:
-            anchor_hashes[fn] = cur_hash
-            anchor_file_hashes[aid] = cur_file_hash
+        if sync_only:
+            if file_exists:
+                anchor_hashes[fn], anchor_file_hashes[aid] = cur_hash, cur_file_hash
             continue
 
         has_anchor_filter = bool(force_anchors) and not any(
@@ -208,6 +249,10 @@ def run_stage1_anchors(
         file_changed = (prev_file_hash is not None and prev_file_hash != cur_file_hash)
         is_new_anchor = (prev_file_hash is None and file_exists)
         prev_cfg_hash = anchor_hashes.get(fn)
+        legacy_hash = _sha256({**hash_payload, "refs": resolved_refs}) if resolved_refs else cur_hash
+        if prev_cfg_hash == legacy_hash and prev_cfg_hash != cur_hash:
+            anchor_hashes[fn] = cur_hash
+            prev_cfg_hash = cur_hash
         config_changed = (
             prev_cfg_hash is not None
             and prev_cfg_hash != cur_hash
@@ -221,7 +266,7 @@ def run_stage1_anchors(
                 print(f"  [{idx:02d}/{len(ctx.anchors)}] {aid} ({fn}) [{reason}].", flush=True)
                 anchor_hashes[fn] = cur_hash
                 anchor_file_hashes[aid] = cur_file_hash
-                ctx.save_state_hashes(state)
+                ctx.save_state_hashes(state, updated_sections={"anchors", "anchor_file_hashes", "anchor_renders"})
                 regenerated_anchors.add(aid)
                 regenerated_anchors.add(fn)
                 continue
@@ -271,10 +316,8 @@ def run_stage1_anchors(
                 f"(Renderer #{rid}: {model_type}, seed={seed_val})...",
                 flush=True,
             )
-            print(
-                f"[QUEUE_ACTIVE] {json.dumps({'idx': idx, 'total': len(ctx.anchors), 'filename': q_fn, 'reason': reason, 'model': model_type, 'frames': 1, 'resolution': res_val, 'take': b_idx + 1, 'take_count': batch_count, 'started_at': round(time.time(), 3)})}",
-                flush=True,
-            )
+            if emit_queue_tags:
+                print(f"[QUEUE_ACTIVE] {json.dumps({'idx': idx, 'total': len(ctx.anchors), 'filename': q_fn, 'reason': reason, 'model': model_type, 'frames': 1, 'resolution': res_val, 'take': b_idx + 1, 'take_count': batch_count, 'started_at': round(time.time(), 3)})}", flush=True)
 
             if target_file.exists():
                 target_file.unlink()
@@ -387,19 +430,18 @@ def run_stage1_anchors(
                 done_ts = round(time.time(), 3)
                 print(f"      -> Saved {target_file.name}{batch_lbl} in {elapsed:.1f}s", flush=True)
 
-            archive_anchor_take_file(
+            tk_anc = archive_anchor_take_file(
                 ctx.anchors_dir, ctx.project_dir, aid, target_file, sp,
                 seed=seed_val, model_type=model_type, resolution=res_val, make_active=True,
                 image_refs=to_proj_rel_paths(ctx.project_dir, resolved_refs),
             )
             anchor_hashes[fn] = cur_hash
             anchor_file_hashes[aid] = _file_sha256(target_file)
-            state.setdefault("anchor_renders", {})[fn] = {"completed_at": done_ts, "elapsed": elapsed}
-            ctx.save_state_hashes(state)
-            print(
-                f"[QUEUE_DONE] {json.dumps({'idx': idx, 'filename': q_fn, 'elapsed': elapsed, 'completed_at': done_ts, 'take': b_idx + 1, 'take_count': batch_count})}",
-                flush=True,
-            )
+            anc_meta = {"completed_at": done_ts, "elapsed": elapsed, **({"take_id": tk_anc["take_id"]} if isinstance(tk_anc, dict) and tk_anc.get("take_id") else {})}
+            ar = state.setdefault("anchor_renders", {}); ar[fn] = ar[q_fn] = ar[q_stem] = anc_meta
+            ctx.save_state_hashes(state, updated_sections={"anchors", "anchor_file_hashes", "anchor_renders"})
+            if emit_queue_tags:
+                print(f"[QUEUE_DONE] {json.dumps({'idx': idx, 'filename': q_fn, 'elapsed': elapsed, 'completed_at': done_ts, 'take': b_idx + 1, 'take_count': batch_count, **({'take_id': tk_anc['take_id']} if isinstance(tk_anc, dict) and tk_anc.get('take_id') else {})})}", flush=True)
             write_engine_status(
                 ctx,
                 {
@@ -503,7 +545,7 @@ def import_anchors_from_dir(ctx: ProjectContext, src_dir_str: str, state: dict) 
             "filename": fn,
             "seed": sp["seed"],
             "prompt": raw_expanded,
-            "refs": ctx.anchor_refs,
+            "refs": to_proj_rel_paths(ctx.project_dir, ctx.anchor_refs),
             "imported_file_hash": _file_sha256(target_file),
         }
         cur_hash = _sha256(hash_payload)
@@ -511,7 +553,7 @@ def import_anchors_from_dir(ctx: ProjectContext, src_dir_str: str, state: dict) 
         imported.add(fn)
         print(f"  [Imported] {matched.name} -> {target_file.name}", flush=True)
 
-    ctx.save_state_hashes(state)
+    ctx.save_state_hashes(state, updated_sections={"anchors", "anchor_file_hashes", "anchor_renders"})
     print(f"Imported {len(imported)} anchor image(s) into {ctx.anchors_dir}.\n", flush=True)
     return imported
 

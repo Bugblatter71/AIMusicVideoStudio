@@ -118,17 +118,32 @@
     }
   }
 
-  async function refreshFalStatus() {
-    try {
-      const slug = window.state?.currentSlug || "";
-      const q = slug ? `?slug=${encodeURIComponent(slug)}` : "";
-      const resp = await fetch(`/api/fal/status${q}`);
-      if (!resp.ok) return;
-      falStatusCache = await resp.json();
+  let _inflightFalPromise = null, _inflightFalSlug = null, _lastFalSlug = null, _lastFalAt = 0;
+  async function refreshFalStatus(force = false) {
+    const slug = window.state?.currentSlug || "";
+    const now = Date.now();
+    if (!force && _inflightFalPromise && _inflightFalSlug === slug) return _inflightFalPromise;
+    if (!force && falStatusCache && _lastFalSlug === slug && (now - _lastFalAt) < 2000) {
       renderStatusBadge();
-    } catch (e) {
-      /* non-fatal when offline */
+      return;
     }
+    const q = slug ? `?slug=${encodeURIComponent(slug)}` : "";
+    _inflightFalSlug = slug;
+    _inflightFalPromise = (async () => {
+      try {
+        const resp = await fetch(`/api/fal/status${q}`);
+        if (!resp.ok) return;
+        falStatusCache = await resp.json();
+        _lastFalSlug = slug;
+        _lastFalAt = Date.now();
+        renderStatusBadge();
+      } catch (e) {
+        /* non-fatal when offline */
+      } finally {
+        _inflightFalPromise = null;
+      }
+    })();
+    return _inflightFalPromise;
   }
   window.refreshFalStatus = refreshFalStatus;
 

@@ -31,15 +31,18 @@ except ImportError:
         handle_scene_split_post_purge = purge_deleted_scene_artifacts = save_project_json_with_purge = None
 
 try:
+    from server_chain import handle_chain_get, handle_chain_post
     from server_fal import handle_fal_get, handle_fal_post, patch_models_payload
     from server_engine_io import load_persisted_max_parallel, norm_engine, parse_valid_engine, requeue_failed_items, reset_session_blocks_for_items
     from server_security import read_json_dict, resolve_config_in_project_safe, resolve_project_dir_safe
 except ImportError:
     try:
+        from work.ui.server_chain import handle_chain_get, handle_chain_post
         from work.ui.server_fal import handle_fal_get, handle_fal_post, patch_models_payload
         from work.ui.server_engine_io import load_persisted_max_parallel, norm_engine, parse_valid_engine, requeue_failed_items, reset_session_blocks_for_items
         from work.ui.server_security import read_json_dict, resolve_config_in_project_safe, resolve_project_dir_safe
     except ImportError:
+        from ui.server_chain import handle_chain_get, handle_chain_post
         from ui.server_fal import handle_fal_get, handle_fal_post, patch_models_payload
         from ui.server_engine_io import load_persisted_max_parallel, norm_engine, parse_valid_engine, requeue_failed_items, reset_session_blocks_for_items
         from ui.server_security import read_json_dict, resolve_config_in_project_safe, resolve_project_dir_safe
@@ -116,7 +119,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             self.handle_get_project_queue(slug)
             return
 
-        # 2b. API: Project Characters
+        # 2b. API: Project Characters & Scene Chunks
+        if handle_chain_get and handle_chain_get(self, srv, path, parsed, _require_project):
+            return
         if path.startswith("/api/project/") and path.endswith("/characters"):
             slug = unquote(path[len("/api/project/"): -len("/characters")].strip("/"))
             try:
@@ -124,6 +129,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             except ImportError:
                 from work.pipeline.characters import handle_characters_api
             handle_characters_api(self, "get_characters", slug=slug)
+            return
+
+        if path.startswith("/api/project/") and path.endswith("/waveform"):
+            slug = unquote(path[len("/api/project/"): -len("/waveform")].strip("/"))
+            cfg_n = parse_qs(parsed.query).get("config", [None])[0]
+            try: from work.ui import server_media
+            except ImportError: import server_media
+            server_media.handle_get_waveform(self, srv, slug, config_name=cfg_n)
             return
 
         if path.startswith("/api/project/"):
@@ -214,7 +227,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             self.send_json({"success": True, "dummy_render": srv.dummy_render_mode})
             return
 
-        # Characters & Anchors API Actions
+        # Characters, Anchors & Chunks API Actions
+        if handle_chain_post and handle_chain_post(self, srv, path, body, _require_project):
+            return
         if "/characters/" in path or path.startswith("/api/anchors/"):
             try:
                 from pipeline.stage1_anchors import handle_anchors_api; from pipeline.characters import handle_characters_api
@@ -282,7 +297,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             slug = (body or {}).get("slug")
             if not slug:
                 self.send_error_json("slug is required"); return
-            if not _require_project(self, srv, slug, need_cfg=False)[0]: return
+            p_dir, _ = _require_project(self, srv, slug, need_cfg=False)
+            if not p_dir: return
+            c_f = resolve_config_in_project_safe(p_dir)
+            if c_f and getattr(srv, "ProjectContext", None):
+                try:
+                    from pipeline.stage1_anchors import collect_missing_scene_anchors
+                    from pipeline.anchor_takes import prepare_targeted_anchor_queue_items
+                    miss_a = collect_missing_scene_anchors(srv.ProjectContext(c_f))
+                    if miss_a: prepare_targeted_anchor_queue_items(srv, slug, miss_a, is_worker_running=True)
+                except Exception: pass
             queue = srv.compute_fast_project_queue(slug, force_recheck=True)
             reset_session_blocks_for_items(srv, [x for x in (queue or []) if x.get("status") == "queued" and x.get("needs_render")], clear_failed=True)
             try: srv.run_queue_worker(slug, force_restart=False)
@@ -793,44 +817,20 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         server_media.stream_file_with_range(self, file_path)
 
     def handle_static_file(self, raw_path: str):
-        srv = _srv()
-        rel_path = raw_path.strip("/")
-        if not rel_path or rel_path == "index.html":
-            file_path = srv.STATIC_DIR / "index.html"
-        else:
-            file_path = (srv.STATIC_DIR / rel_path).resolve()
-
-        # Security check: prevent directory traversal outside static dir
         try:
-            file_path.relative_to(srv.STATIC_DIR)
-        except ValueError:
-            self.send_error_json("Access denied", status=HTTPStatus.FORBIDDEN)
-            return
-
-        if not file_path.is_file():
-            self.send_error_json("Asset not found", status=HTTPStatus.NOT_FOUND)
-            return
-
-        mime_type, _ = mimetypes.guess_type(str(file_path))
-        mime_type = mime_type or "text/plain"
-        if file_path.suffix in (".html", ".css", ".js"):
-            mime_type += "; charset=utf-8"
-
-        data = file_path.read_bytes()
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", mime_type)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-        self.end_headers()
-        self.wfile.write(data)
+            from work.ui import server_media
+        except ImportError:
+            import server_media
+        server_media.handle_static_file(self, _srv(), raw_path)
 
 
-def run_server(port: int = 7860):
+def run_server(port: int = 7860, open_browser: bool = False):
     srv = _srv()
     host = "127.0.0.1"
     httpd = ThreadingHTTPServer((host, port), StudioRequestHandler)
+    if open_browser:
+        import webbrowser
+        threading.Thread(target=webbrowser.open, args=(f"http://{host}:{port}",), daemon=True).start()
     print("=" * 76)
     print(f"  Music Video Generation Studio - UI Server")
     print("=" * 76)

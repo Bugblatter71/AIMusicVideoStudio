@@ -18,6 +18,10 @@ async function waitForIdle(page, timeout = 45000) {
 
 test.describe('Music Video Studio - Render Queue & Stem UI Suite', () => {
   test.beforeEach(async ({ page }) => {
+    // Suppress first-run onboarding modal for deterministic queue E2E tests
+    await page.addInitScript(() => {
+      try { localStorage.setItem('mvg_welcome_dont_ask_v1', '1'); } catch (_) {}
+    });
     // Navigate directly to test_project
     await page.goto('/?project=test_project');
     // Wait for project to be selected and scenes loaded

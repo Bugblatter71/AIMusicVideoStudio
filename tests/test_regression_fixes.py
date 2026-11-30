@@ -2492,6 +2492,164 @@ console.log("STEM_DROPDOWN_DISK_VERIFIED_OK");
             reconciled = json.loads((ctx.jobs_dir / "v3_timeline.json").read_text(encoding="utf-8"))
             self.assertEqual([e["id"] for e in reconciled], ["S01", "S02"])
 
+    def test_16_ui_startup_perf_caches_and_waveform(self):
+        """Verify JPEG SOF parser, stat-keyed SHA cache, strip cache, ETag 304, and /waveform endpoint."""
+        import io
+        from pipeline import perf_cache
+        from pipeline.media_utils import resolve_ffmpeg_path
+        from ui import server, server_media
+
+        ffmpeg_bin = resolve_ffmpeg_path(WORKSPACE_ROOT, "", None)
+        with tempfile.TemporaryDirectory(prefix="mvg_perf_") as tmp:
+            root = Path(tmp)
+            pdir, cfg_path = _make_mini_project(root, "perf_proj")
+            audio_p = pdir / "audio" / "master_audio.mp3"
+            audio_p.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                [str(ffmpeg_bin), "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2.0", "-c:a", "libmp3lame", str(audio_p)],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["project"]["master_audio"] = "audio/master_audio.mp3"
+            cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+            # 1. Stat-keyed file sha256 invalidates cleanly on content write
+            probe_f = pdir / "probe.txt"
+            probe_f.write_text("alpha", encoding="utf-8")
+            h1 = perf_cache.cached_file_sha256(probe_f)
+            self.assertEqual(h1, perf_cache.cached_file_sha256(probe_f))
+            probe_f.write_text("beta-changed", encoding="utf-8")
+            self.assertNotEqual(h1, perf_cache.cached_file_sha256(probe_f))
+
+            # 2. Pure-Python JPEG dimensions reader + strip cache (zero ffprobe on hit)
+            strip_p = pdir / "work" / "frames" / "S01_strip.jpg"
+            strip_p.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                [str(ffmpeg_bin), "-y", "-f", "lavfi", "-i", "color=c=navy:s=640x180:d=0.1", "-vframes", "1", str(strip_p)],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            self.assertEqual(perf_cache.read_jpeg_dimensions(strip_p), (640, 180))
+            clip_p = pdir / "work" / "renders" / "S01_solo_832x480.mp4"
+            clip_p.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                [str(ffmpeg_bin), "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:d=2.0", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(clip_p)],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+
+            class _RespHandler:
+                def __init__(self, path="/", headers=None):
+                    self.path = path
+                    self.headers = headers or {}
+                    self.status = None
+                    self.resp_headers = {}
+                    self.wfile = io.BytesIO()
+                    self.json_payload = None
+                def send_response(self, c): self.status = int(c)
+                def send_header(self, k, v): self.resp_headers[k] = v
+                def end_headers(self): pass
+                def send_json(self, d, status=200): self.status = int(status); self.json_payload = d
+                def send_error_json(self, msg, status=400): self.status = int(status); self.json_payload = {"error": msg}
+
+            with mock.patch.object(server, "PROJECTS_DIR", pdir.parent), mock.patch.object(server, "WORKSPACE_ROOT", WORKSPACE_ROOT):
+                # Waveform endpoint generates & caches peaks JSON
+                wh = _RespHandler("/api/project/perf_proj/waveform")
+                server_media.handle_get_waveform(wh, server, "perf_proj")
+                self.assertEqual(wh.status, 200)
+                self.assertTrue(wh.json_payload["success"])
+                self.assertGreater(len(wh.json_payload["peaks"]), 100)
+                self.assertTrue((pdir / "work" / "audio" / ".waveform_peaks_v1.json").is_file())
+
+                # Strip endpoint avoids ffprobe when non-5-frame proportional strip is newer than clip & returns ETag / 304
+                with mock.patch.object(server_media.subprocess, "check_output", side_effect=AssertionError("ffprobe must not run")):
+                    sh1 = _RespHandler("/media/perf_proj/strip/S01?t=1")
+                    server_media.handle_media_stream(sh1, "perf_proj/strip/S01")
+                    self.assertEqual(sh1.status, 200)
+                    etag = sh1.resp_headers.get("ETag")
+                    self.assertTrue(etag)
+                    sh2 = _RespHandler("/media/perf_proj/strip/S01?t=1", headers={"If-None-Match": etag})
+                    server_media.handle_media_stream(sh2, "perf_proj/strip/S01")
+                    self.assertEqual(sh2.status, 304)
+
+    def test_17_auto_generate_missing_scene_and_chunk_anchors(self):
+        """Single-scene --skip-anchors renders must auto-generate missing Stage 1 start/chunk anchors instead of crashing."""
+        from pipeline import cli as pipeline_cli
+
+        with tempfile.TemporaryDirectory(prefix="mvg_miss_anc_") as tmp:
+            pdir, cfg_path = _make_mini_project(Path(tmp), "miss_anc_proj")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["profiles_file"] = str(WORKSPACE_ROOT / "model_profiles.json")
+            cfg.get("models", {}).pop("video_renderers", None)
+            cfg["anchors"] = [
+                {"filename": "A24_Start.jpg", "seed": 101, "prompt": "Monochrome Metropolis skyline"},
+                {"filename": "A25_ChunkCut.jpg", "seed": 102, "prompt": "Subterranean turbine cavern"},
+                {"filename": "A99_Unrelated.jpg", "seed": 103, "prompt": "Unused anchor"},
+            ]
+            cfg["scenes"] = [{
+                "id": "S01", "start": 0.0, "end": 4.0, "mode": "silent_locked", "stem": "silent",
+                "anchor": "A24_Start.jpg", "seed": 500, "prompt": "Skyline sweep",
+                "chunks": [
+                    {"id": "c01", "start_offset": 0.0, "end_offset": 2.0, "seed": 501, "prompt": "Chunk 1"},
+                    {"id": "c02", "start_offset": 2.0, "end_offset": 4.0, "seed": 502, "anchor": "A25_ChunkCut.jpg", "prompt": "Chunk 2"},
+                ],
+            }]
+            cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+            with mock.patch.object(sys, "argv", ["run_overnight_v3.py", str(cfg_path), "S01", "--skip-anchors", "--no-stitch", "--no-queue-sync", "--dummy"]):
+                pipeline_cli.main()
+
+            self.assertTrue((pdir / "work" / "anchors" / "A24_Start.jpg").is_file())
+            self.assertTrue((pdir / "work" / "anchors" / "A25_ChunkCut.jpg").is_file())
+            self.assertFalse((pdir / "work" / "anchors" / "A99_Unrelated.jpg").exists())
+            self.assertTrue(any((pdir / "work" / "renders").glob("S01_*.mp4")))
+
+    def test_18_anchor_done_queue_dedup_and_stage_metadata(self):
+        """Anchor renders must retain stage='anchor' ('1 img') in done_history.json and never duplicate when proc exit lags >5s behind SSE."""
+        from ui import server, server_queue_history
+
+        with tempfile.TemporaryDirectory(prefix="mvg_anc_done_") as tmp:
+            pdir = Path(tmp) / "anc_proj"
+            (pdir / "work" / "jobs").mkdir(parents=True, exist_ok=True)
+            with mock.patch.object(server, "PROJECTS_DIR", pdir.parent):
+                recs = server_queue_history.record_done_items(server, pdir, [{
+                    "output_filename": "A24_Mono_Skyline_Dawn_s3101",
+                    "filename": "A24_Mono_Skyline_Dawn_s3101.jpg",
+                    "stage": "anchor", "anchor_id": "A24", "scene_id": "A24", "seed": 3101,
+                    "status": "completed", "completed_at": 1795881473.844, "elapsed": 417.6,
+                    "model_type": "qwen_image_21_7B", "resolution": "1920x1080",
+                }])
+                self.assertEqual(len(recs), 1)
+                self.assertEqual(recs[0].get("stage"), "anchor")
+                self.assertEqual(recs[0].get("frames"), 1)
+
+        # Node VM check: SSE [QUEUE_DONE] at T=1000.0 + queue item marked completed + API done_queue at T=1008.5 (>5s teardown lag) => single entry with stage='anchor'
+        node_code = r"""
+        const fs = require("fs"), vm = require("vm"), path = require("path"), assert = require("assert");
+        const jsDir = process.argv[1];
+        const ctx = {
+          console, Math, Number, String, Boolean, Array, Object, Date, Map, Set, JSON, RegExp, parseInt, parseFloat, isNaN,
+          window: null,
+          document: { getElementById: () => null, querySelectorAll: () => [], addEventListener: () => {} },
+          state: { currentSlug: "nty2", renderQueue: [{ id: "A24_Mono_Skyline_Dawn_s3101", output_filename: "A24_Mono_Skyline_Dawn_s3101", filename: "A24_Mono_Skyline_Dawn_s3101.jpg", stage: "anchor", scene_id: "A24", status: "rendering", model_type: "qwen_image_21_7B" }] },
+        };
+        ctx.window = ctx;
+        vm.runInNewContext(fs.readFileSync(path.join(jsDir, "queue_engines.js"), "utf8"), ctx);
+        const match = ctx.state.renderQueue[0];
+        Object.assign(match, { status: "completed", _fromSse: true, needs_render: false, elapsed: 417.6, completed_at: 1795881465.2 });
+        ctx.recordDoneQueueItem(match, { filename: "A24_Mono_Skyline_Dawn_s3101.jpg", elapsed: 417.6, completed_at: 1795881465.2 });
+        ctx.applyQueueApiResponse({
+          slug: "nty2",
+          queue: [{ id: "A26_s3103", output_filename: "A26_s3103", filename: "A26_s3103.jpg", stage: "anchor", status: "queued" }],
+          done_queue: [{ id: "A24_Mono_Skyline_Dawn_s3101", output_filename: "A24_Mono_Skyline_Dawn_s3101", filename: "A24_Mono_Skyline_Dawn_s3101.jpg", scene_id: "A24", status: "completed", completed_at: 1795881473.844, elapsed: 417.6, model_type: "qwen_image_21_7B" }],
+        });
+        const done = ctx.getDoneQueueEntries(ctx.state.renderQueue);
+        assert.strictEqual(done.length, 1, "Expected 1 deduplicated done item, got " + done.length);
+        assert.strictEqual(done[0].stage, "anchor", "Expected stage=anchor preserved");
+        console.log("ANCHOR_DONE_DEDUP_OK");
+        """
+        res = subprocess.run(["node", "-e", node_code, str(WORKSPACE_ROOT / "work" / "ui" / "static" / "js")], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"Node VM failed:\nSTDOUT:{res.stdout}\nSTDERR:{res.stderr}")
+        self.assertIn("ANCHOR_DONE_DEDUP_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -532,7 +532,7 @@ function updateProjectSettingsUI() {
     const endS = scs.length ? Number(scs[scs.length - 1]?.end || 0) : Number(p.total_duration || 0);
     fadeEndEl.placeholder = endS > 0 ? `End of video (${endS.toFixed(2)}s)` : "End of video";
   }
-  document.getElementById("cfgRenderOverlap").value = p.render_overlap_seconds ?? 1.0;
+  document.getElementById("cfgRenderOverlap").value = p.render_overlap_seconds ?? 0;
 
   document.getElementById("cfgDefaultAnchorRenderer").value = String(m.default_anchor_renderer || 3);
   document.getElementById("cfgDefaultVideoRenderer").value = String(m.default_video_renderer || 1);
@@ -662,7 +662,7 @@ function syncSettingsFormToState(id) {
   else if (id === "cfgFps") p.fps = parseInt(val) || 24;
   else if (id === "cfgFadeOut") { const n = parseFloat(val); p.fade_out_last_scene_seconds = isNaN(n) ? 2.0 : Math.max(0, n); }
   else if (id === "cfgFadeOutEnd") { const n = parseFloat(val); if (val === "" || isNaN(n)) delete p.fade_out_end_seconds; else p.fade_out_end_seconds = Math.max(0, n); }
-  else if (id === "cfgRenderOverlap") { const n = parseFloat(val); p.render_overlap_seconds = (val === "" || isNaN(n)) ? 1.0 : Math.max(0, n); }
+  else if (id === "cfgRenderOverlap") { const n = parseFloat(val); p.render_overlap_seconds = (val === "" || isNaN(n)) ? 0 : Math.max(0, n); }
   else if (id === "cfgDefaultAnchorRenderer") m.default_anchor_renderer = /^\d+$/.test(val) ? parseInt(val, 10) : (val || 3);
   else if (id === "cfgDefaultAnchorResolution") {
     const profDef = state.models?.anchor_shared_settings?.resolution || "1920x1080";

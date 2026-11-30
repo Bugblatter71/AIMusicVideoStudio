@@ -12,16 +12,16 @@ try:
     from pipeline.context import ProjectContext as _DEF_PC, derive_split_scene_ids, derive_duplicate_scene_id, split_scene_in_project_data, delete_scene_in_project_data, duplicate_scene_in_project_data, duplicate_scene_with_takes, resolve_scene_padding
     from pipeline.stage2_hashes import compute_project_task_hashes as _DEF_CPTH
     from pipeline.takes import ensure_baseline_takes_seeded, try_auto_promote_vault_hit
-    from pipeline.media_utils import attach_queue_time_estimates, resolve_rendered_clip_path as _DEF_RRCP
+    from pipeline.media_utils import attach_queue_time_estimates, resolve_rendered_clip_path as _DEF_RRCP, _file_sha256 as _DEF_SHA
 except ImportError:
     try:
         from work.pipeline.context import ProjectContext as _DEF_PC, derive_split_scene_ids, derive_duplicate_scene_id, split_scene_in_project_data, delete_scene_in_project_data, duplicate_scene_in_project_data, duplicate_scene_with_takes, resolve_scene_padding
         from work.pipeline.stage2_hashes import compute_project_task_hashes as _DEF_CPTH
         from work.pipeline.takes import ensure_baseline_takes_seeded, try_auto_promote_vault_hit
-        from work.pipeline.media_utils import attach_queue_time_estimates, resolve_rendered_clip_path as _DEF_RRCP
+        from work.pipeline.media_utils import attach_queue_time_estimates, resolve_rendered_clip_path as _DEF_RRCP, _file_sha256 as _DEF_SHA
     except ImportError:
         from run_overnight_v3 import ProjectContext as _DEF_PC, compute_project_task_hashes as _DEF_CPTH, resolve_rendered_clip_path as _DEF_RRCP, derive_split_scene_ids, derive_duplicate_scene_id, split_scene_in_project_data, delete_scene_in_project_data, duplicate_scene_in_project_data, duplicate_scene_with_takes, resolve_scene_padding
-        ensure_baseline_takes_seeded = try_auto_promote_vault_hit = attach_queue_time_estimates = None
+        ensure_baseline_takes_seeded = try_auto_promote_vault_hit = attach_queue_time_estimates = _DEF_SHA = None
 try:
     from ui.server_fal import enrich_queue_with_fal_metadata
     from ui.server_engines import active_rendering_map, dedupe_rendering_queue_items, extract_backend_overrides, read_queue_json_locked, reset_session_blocks_for_items, write_queue_json_locked
@@ -228,7 +228,7 @@ def _compute_fast_project_queue_impl(slug: str, force_recheck: bool = False) -> 
                 aid = extract_anchor_id(p.name)
                 if re.match(r"^A\d{2}[a-z]?$", aid):
                     try:
-                        disk_anchors[aid] = {"path": p, "mtime": p.stat().st_mtime, "hash": hashlib.sha256(p.read_bytes()).hexdigest()[:16]}
+                        disk_anchors[aid] = {"path": p, "mtime": p.stat().st_mtime, "hash": _DEF_SHA(p) if _DEF_SHA else hashlib.sha256(p.read_bytes()).hexdigest()[:16]}
                     except Exception: pass
 
     scenes = data.get("scenes", [])
@@ -490,6 +490,11 @@ def _compute_fast_project_queue_impl(slug: str, force_recheck: bool = False) -> 
             if alt_h != hashes_file and alt_h.is_file(): alt_h.write_text(h_txt, encoding="utf-8")
         except Exception: pass
 
+    try:
+        try: from server_chain import annotate_chain_queue_items
+        except ImportError: from work.ui.server_chain import annotate_chain_queue_items
+        annotate_chain_queue_items(queue, scene_by_id, ctx=ctx)
+    except Exception: pass
     try:
         attach_queue_take_metadata(proj_dir, queue)
         write_queue_json_locked(srv, queue_file, queue)

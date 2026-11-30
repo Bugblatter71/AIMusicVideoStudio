@@ -1,11 +1,36 @@
 ---
 name: mvg-queue-and-wan2gp
-description: Queue diagnostics, multi-engine scheduling (Local GPU / fal.ai / MiniMax), Wan2GP integration rules, CUDA OOM auto-retry, state hashes validation, and cancellation recovery.
+description: Studio UI queue submission, anchor/scene queuing rules, non-blocking rendering policy, queue diagnostics, multi-engine scheduling (Local GPU / fal.ai / MiniMax), Wan2GP integration rules, CUDA OOM auto-retry, state hashes validation, and cancellation recovery.
 ---
 
 # MVG Queue Engine & Wan2GP Integration
 
-Use this skill to debug render queue states, understand multi-engine scheduling, inspect `failed` / `CUDA OOM` items, validate `model_profiles.json`, or trace cancellation recovery.
+Use this skill whenever submitting anchors or scenes to render, modifying queued project state, debugging render queue states, inspecting `failed` / `CUDA OOM` items, validating `model_profiles.json`, or tracing cancellation recovery.
+
+---
+
+## 0. Agent Studio-First Queuing & Non-Blocking Rules (CRITICAL)
+
+> [!IMPORTANT]
+> **Never** launch live GPU renders directly via CLI `python work/run_overnight_v3.py ...` inside `run_command`, **never** edit `v3_queue.json` directly while Studio is running, and **never** set `schedule` timers or polling loops to wait for renders. Direct CLI runs block chat turns, bypass `v3_queue.json`, and hide regenerated anchors from the Studio **Queue** list.
+
+1. **Always Use the Live Studio UI HTTP API (`http://127.0.0.1:7860`, `BypassSandbox: true`, `<1s` return)**:
+   - **Check status / queue (read-only)**:
+     - `GET /api/render/status`
+     - `GET /api/project/<slug>/queue` (returns `queue` and `done_queue`)
+   - **Save project JSON edits safely**:
+     - `PUT /api/project/<slug>` with the full updated project JSON (takes a backup, locks queue/state files, recomputes hashes + Done history, and wakes an active worker cleanly).
+   - **Queue anchors (visible in both Queue & Done lists)**:
+     - Put desired seed/prompt/renderer on `anchors[i]` first (`PUT /api/project/<slug>`), then send:
+       `POST /api/render/start` with `{"slug": "<slug>", "args": ["--anchors-only", "A28", "A29"]}`
+     - Pass anchor IDs (`"A28"`, `"ALL"`) or multi-take counts (`"A28:x3"`). Use `":s<seed>"` only when forcing a one-off seed override; put normal seeds directly in `anchors[i].seed`.
+   - **Start or target scene renders**:
+     - `POST /api/render/start` with `{"slug": "<slug>"}` (starts all pending queue items) or `{"slug": "<slug>", "args": ["S13"]}` (single scene) or `{"slug": "<slug>", "args": ["stitch"]}` (`POST /api/stitch` also triggers restitching).
+   - **Curate queue items cleanly**:
+     - `POST /api/queue/enqueue`, `POST /api/queue/reorder`, `POST /api/queue/move`, `POST /api/queue/remove`, `POST /api/render/stop`.
+2. **Avoid Re-Queuing Verified-Clean Scenes on Shared `@character` / Global Negative Edits**:
+   - Editing a shared `@character` look or `video_shared_settings.negative_prompt` changes task hashes for **every** scene referencing it. When you only want specific scenes re-rendered, scope edits to those scenes (e.g., per-scene `negative_prompt` / look clone) or selectively sync `state_hashes.json` for already-verified clean renders before queuing.
+3. **CLI Only When Offline**: Only use `python work/run_overnight_v3.py` in a terminal for offline commands (`--list`, `--sync-hashes`, `stitch`, `import-clip`), `--dummy` tests, or when Studio UI (`127.0.0.1:7860`) is stopped and the user asks for an offline batch run.
 
 ---
 

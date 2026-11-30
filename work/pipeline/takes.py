@@ -8,13 +8,9 @@ import shutil
 import sys
 import time
 from pathlib import Path
+from .perf_cache import baseline_seed_get, baseline_seed_set, baseline_seed_sig
 from .prompts import extract_anchor_id
-from .project_paths import (
-    _BUILTIN_RES_MAP, _P1_SYNC_KEYS, _P2_SYNC_KEYS, _resolve_take_target_resolution,
-    find_companion_pass1_take, path_rel_str, resolve_project_dirs, resolve_state_hashes_paths,
-    resolve_take_target_renderer, resolve_vault_media_path, restore_active_files_after_vault,
-    sync_restored_scene_fields,
-)
+from .project_paths import _BUILTIN_RES_MAP, _P1_SYNC_KEYS, _P2_SYNC_KEYS, _resolve_take_target_resolution, find_companion_pass1_take, path_rel_str, resolve_project_dirs, resolve_state_hashes_paths, resolve_take_target_renderer, resolve_vault_media_path, restore_active_files_after_vault, relativize_task_paths, sync_restored_scene_fields
 
 
 def safe_link_or_copy(src: Path, dst: Path) -> bool:
@@ -168,8 +164,13 @@ def ensure_baseline_takes_seeded(proj_dir: Path, config_file: Path | None = None
     renders_dir = resolve_project_dirs(proj_dir, config_file=config_file)["renders"]
     if not renders_dir.is_dir():
         return load_takes_manifest(proj_dir)
+    if config_file is not None and (hit := baseline_seed_get(proj_dir, baseline_seed_sig(proj_dir, renders_dir, config_file, get_takes_manifest_path(proj_dir)))) is not None:
+        return hit
     with locked_file_op(get_takes_manifest_path(proj_dir).with_suffix(".lock")):
-        return _ensure_baseline_takes_seeded_locked(proj_dir, renders_dir, config_file)
+        res = _ensure_baseline_takes_seeded_locked(proj_dir, renders_dir, config_file)
+    if config_file is not None:
+        baseline_seed_set(proj_dir, baseline_seed_sig(proj_dir, renders_dir, config_file, get_takes_manifest_path(proj_dir)), res)
+    return res
 
 
 def _ensure_baseline_takes_seeded_locked(proj_dir: Path, renders_dir: Path, config_file: Path | None = None) -> dict:
@@ -371,7 +372,7 @@ def after_scene_render(
             "model_type": str(t_dict.get("model_type", "")), "backend": str(t_dict.get("_backend") or t_dict.get("backend") or "local"),
             "fal_endpoint": str((t_dict.get("_fal_spec") or {}).get("endpoint") or t_dict.get("fal_endpoint") or ""),
             "scene_snapshot": copy.deepcopy(sc), "label": f"Take {len(existing) + 1}",
-            "render_settings": {k: v for k, v in t_dict.items() if k not in ("audio_path", "image_start", "image_end") and not str(k).startswith("_")},
+            "render_settings": relativize_task_paths({k: v for k, v in t_dict.items() if k not in ("audio_path", "image_start", "image_end") and not str(k).startswith("_")}, base_dir=ctx.project_dir),
         }
         idx = next((i for i, t in enumerate(existing) if t.get("take_id") == take_id and t.get("out_name") == out_name), None)
         if idx is not None: existing[idx] = take_entry
@@ -475,7 +476,7 @@ def try_auto_promote_vault_hit(proj_dir: Path, *args, **kwargs) -> bool:
         state.setdefault("tasks", {})[target_out_name] = t["task_hash"]
         if cur_anchor_hash and aid:
             state.setdefault("anchor_file_hashes", {})[extract_anchor_id(aid)] = cur_anchor_hash
-        if t.get("render_settings"): state.setdefault("settings_store", {})[target_out_name] = t["render_settings"]
+        if t.get("render_settings"): state.setdefault("settings_store", {})[target_out_name] = relativize_task_paths(t["render_settings"], base_dir=proj_dir)
         state.setdefault("scene_renders", {})[target_out_name] = {
             "render_start": t.get("render_start"), "render_end": t.get("render_end"),
             "frames": t.get("frames"), "elapsed": t.get("elapsed_s"), "completed_at": t.get("created_at"),
@@ -570,7 +571,7 @@ def promote_take_to_active(
         for hk in ("task_hashes", "tasks"):
             if t_hash: state_data.setdefault(hk, {})[tk_out] = t_hash
             else: state_data.get(hk, {}).pop(tk_out, None)
-        if tk.get("render_settings"): state_data.setdefault("settings_store", {})[tk_out] = tk["render_settings"]
+        if tk.get("render_settings"): state_data.setdefault("settings_store", {})[tk_out] = relativize_task_paths(tk["render_settings"], base_dir=proj_dir)
         state_data.setdefault("scene_renders", {})[tk_out] = {
             "render_start": tk.get("render_start"), "render_end": tk.get("render_end"),
             "frames": tk.get("frames"), "elapsed": tk.get("elapsed_s"), "completed_at": tk.get("created_at"),

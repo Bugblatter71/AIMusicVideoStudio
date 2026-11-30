@@ -489,6 +489,83 @@ class TestSceneRenderPadding(unittest.TestCase):
         cov_with_pad, _, _ = check_scene_render_coverage(ctx.ffmpeg, mp4_path, scene_renders, out_name, 10.0, 15.0, allow_tail_pad=True)
         self.assertTrue(cov_with_pad, "With allow_tail_pad=True, shorter render must be accepted for tail-padding")
 
+    def test_12_default_render_overlap_is_zero(self):
+        """UI HTML, JS settings sync, project_template.json, and ProjectContext default render overlap to 0."""
+        import re
+        import subprocess
+
+        html_txt = (WORKSPACE_ROOT / "work" / "ui" / "static" / "index.html").read_text(encoding="utf-8")
+        m = re.search(r'<input[^>]*id="cfgRenderOverlap"[^>]*>', html_txt)
+        self.assertIsNotNone(m, "Expected #cfgRenderOverlap input in index.html")
+        self.assertIn('value="0"', m.group(0))
+
+        tpl = json.loads((WORKSPACE_ROOT / "project_template.json").read_text(encoding="utf-8"))
+        self.assertEqual(tpl["project"].get("render_overlap_seconds"), 0.0)
+
+        # ProjectContext when render_overlap_seconds is omitted
+        pdata_omitted = copy.deepcopy(self.base_project_data)
+        pdata_omitted["project"].pop("render_overlap_seconds", None)
+        self.project_json.write_text(json.dumps(pdata_omitted, indent=2), encoding="utf-8")
+        ctx = ProjectContext(self.project_json)
+        self.assertEqual(ctx.head_overlap_s, 0.0)
+        self.assertEqual(ctx.tail_overlap_s, 0.0)
+
+        node_script = r"""
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+const els = {};
+function mkEl(id) {
+  return {
+    id, value: "", checked: false, innerHTML: "", style: {}, title: "",
+    options: [], dataset: {}, childNodes: [],
+    classList: { add() {}, remove() {}, toggle() {} },
+    add(opt) { this.appendChild(opt); },
+    appendChild(c) { this.options.push(c); return c; },
+    addEventListener() {}, querySelectorAll: () => [],
+  };
+}
+const ctx = {
+  console, Math, Number, parseFloat, parseInt, isNaN, Array, Object, Set, String, Boolean, JSON,
+  Option: function(text, value) { return { textContent: text, text, value, dataset: {} }; },
+  escapeHtml: (s) => String(s ?? ""),
+  markProjectDirty() {},
+  updateMasterResolutionInfoUI() {},
+  state: {
+    projectData: { project: { name: "Test" }, models: {}, scenes: [] },
+    assets: { audio_files: [] },
+    models: { video_resolutions: { "4": { width: 1344, height: 768, name: "768p", aspect: "16:9", vram_footprint: "Rec", description: "" } } },
+    selectedSceneIdx: null,
+  },
+  document: {
+    getElementById: (id) => (els[id] = els[id] || mkEl(id)),
+    createElement: (tag) => { const e = mkEl("__c_" + tag); e.tagName = tag.toUpperCase(); return e; },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+  },
+  window: null,
+};
+ctx.window = ctx; ctx.global = ctx;
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync("work/ui/static/js/anchors_and_settings.js", "utf8"), ctx);
+
+ctx.updateProjectSettingsUI();
+assert.strictEqual(els.cfgRenderOverlap.value, 0, "Omitted render_overlap_seconds must populate 0");
+
+els.cfgRenderOverlap.value = "1.5";
+ctx.syncSettingsFormToState("cfgRenderOverlap");
+assert.strictEqual(ctx.state.projectData.project.render_overlap_seconds, 1.5);
+
+els.cfgRenderOverlap.value = "";
+ctx.syncSettingsFormToState("cfgRenderOverlap");
+assert.strictEqual(ctx.state.projectData.project.render_overlap_seconds, 0, "Blank input must default to 0");
+console.log("DEFAULT_RENDER_OVERLAP_ZERO_OK");
+"""
+        res = subprocess.run(["node", "-e", node_script], cwd=str(WORKSPACE_ROOT), capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"Node VM failed:\nSTDOUT:{res.stdout}\nSTDERR:{res.stderr}")
+        self.assertIn("DEFAULT_RENDER_OVERLAP_ZERO_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -553,7 +553,7 @@ class TestFalIntegration(unittest.TestCase):
 
     def test_08_frontend_html_script_tag_and_node_vm_checks(self):
         html_txt = (WORKSPACE_ROOT / "work" / "ui" / "static" / "index.html").read_text(encoding="utf-8")
-        self.assertIn("js/fal_settings.js?v=1", html_txt)
+        self.assertRegex(html_txt, r"js/fal_settings\.js\?v=\d+")
 
         node_script = r"""
 const fs = require("fs");
