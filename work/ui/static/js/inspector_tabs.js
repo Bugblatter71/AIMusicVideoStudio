@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  const VALID_TABS = ["render", "prompt", "chunks", "takes"];
+  const VALID_TABS = ["render", "prompt", "chunks", "takes", "critique"];
   const STORAGE_KEY = "mvg_inspector_subtab_v1";
   let _activeTab = "render";
   let _initialized = false;
@@ -85,6 +85,8 @@
       if (typeof requestAnimationFrame === "function") {
         requestAnimationFrame(() => window.syncVideoRoiOverlays?.(sc));
       }
+    } else if (next === "critique") {
+      if (sc) window.refreshCritiquePanel?.(sc, { fetchIfMissing: true });
     }
     if (sc) refreshInspectorTabBadges(sc);
   }
@@ -191,6 +193,7 @@
     _refreshChunksTabBadge(sc);
     syncTakesEmptyStateUI();
     _refreshTakesTabBadge();
+    window.refreshCritiqueTabBadge?.(sc);
   }
 
   function initInspectorTabs() {

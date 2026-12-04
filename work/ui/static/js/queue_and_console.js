@@ -89,9 +89,9 @@ async function loadProjectQueue(slug = state.currentSlug) {
 
       // Reconcile queue rows against active per-engine statuses and SSE stream
       window.reconcileQueueStatuses?.(json.queue, st, engStatus, isRunning);
-
       if (slug !== state.currentSlug || (json?.slug && json.slug !== state.currentSlug)) return;
-    if (window.applyQueueApiResponse) window.applyQueueApiResponse(json, slug); else state.renderQueue = json.queue;
+      if (window.applyQueueApiResponse) window.applyQueueApiResponse(json, slug); else state.renderQueue = json.queue;
+      if (Array.isArray(json.vlm_queue)) state.vlmQueue = json.vlm_queue;
       state.calibrationAlphaByRes = {};
       json.queue.forEach((t) => {
         const resKey = String(t.effective_resolution || t.resolution || "").toLowerCase();
@@ -151,15 +151,11 @@ async function loadProjectQueue(slug = state.currentSlug) {
 }
 
 function renderQueueUI() {
-  const queue = state.renderQueue || [];
-  const tbody = document.getElementById("queueTableBody");
+  const queue = state.renderQueue || [], tbody = document.getElementById("queueTableBody");
   if (!tbody) return;
-
   const totalCount = queue.length;
   const isEngineRunning = Boolean(
-    state.isEngineRunning ||
-    (state.activeRenderTask && state.activeRenderTask.status === "rendering") ||
-    queue.some((t) => t.status === "rendering")
+    state.isEngineRunning || (state.activeRenderTask && state.activeRenderTask.status === "rendering") || queue.some((t) => t.status === "rendering")
   );
   const runBtn = document.getElementById("btnRenderAll");
   if (runBtn) {
@@ -173,32 +169,23 @@ function renderQueueUI() {
   const queuedOnlyCount = queue.filter((t) => t.status === "queued").length;
   const failedCount = queue.filter((t) => t.status === "failed").length;
   const queuedCount = renderingCount + queuedOnlyCount + failedCount;
+  const vlmC = window.getCritiqueQueueCounts ? window.getCritiqueQueueCounts() : { rendering: 0, pending: 0, total: 0 };
   const doneItems = window.getDoneQueueEntries ? window.getDoneQueueEntries(queue) : queue.filter((t) => t.status === "completed");
-  const doneCount = doneItems.length;
-  const skippedCount = queue.filter((t) => t.status === "skipped").length;
+  const doneCount = doneItems.length, skippedCount = queue.filter((t) => t.status === "skipped").length;
   const pendingEstSec = queue
     .filter((t) => t.status === "queued" || t.status === "rendering" || t.status === "failed")
     .reduce((acc, t) => acc + (t.status === "rendering" ? (Number(t.estimated_remaining_seconds ?? t.remaining_seconds ?? t.estimated_seconds) || 0) : (Number(t.estimated_seconds) || 0)), 0);
   const pendingEtaStr = pendingEstSec > 0 && typeof formatDurationEstimate === "function"
     ? ` (Est. ~${formatDurationEstimate(pendingEstSec)}${renderingCount > 0 ? " remaining" : ""})` : "";
-
   const lblQueued = document.getElementById("lblQueuedTab");
-  if (lblQueued) lblQueued.textContent = isEngineRunning ? "Queued" : "Pending";
-
-  [["countAll", totalCount], ["countQueued", queuedCount], ["countDone", doneCount]].forEach(([id, val]) => {
+  if (lblQueued) lblQueued.textContent = (isEngineRunning || vlmC.rendering > 0) ? "Queued" : "Pending";
+  [["countAll", totalCount + vlmC.total], ["countQueued", queuedCount + vlmC.total], ["countDone", doneCount]].forEach(([id, val]) => {
     const el = document.getElementById(id); if (el) el.textContent = val;
   });
 
   // Active Task Hero Card
-  const activeTask = state.activeRenderTask;
-  const headerRow = document.getElementById("activeTaskHeaderRow");
-  const titleEl = document.getElementById("activeTaskTitle");
-  const headingEl = document.getElementById("activeTaskHeading");
-  const detailsEl = document.getElementById("activeTaskDetails");
-  const timerEl = document.getElementById("activeTaskTimer");
-  const progContainer = document.getElementById("activeProgressBarContainer");
+  const activeTask = state.activeRenderTask, headerRow = document.getElementById("activeTaskHeaderRow"), titleEl = document.getElementById("activeTaskTitle"), headingEl = document.getElementById("activeTaskHeading"), detailsEl = document.getElementById("activeTaskDetails"), timerEl = document.getElementById("activeTaskTimer"), progContainer = document.getElementById("activeProgressBarContainer");
   const hasLanes = Boolean((window.activeEngineCount?.() || 0) > 0 || document.getElementById("multiEngineActiveLanes")?.children?.length);
-
   if (activeTask) {
     if (headingEl) headingEl.textContent = "";
     if (headerRow) headerRow.style.display = hasLanes ? "none" : "flex";
@@ -213,17 +200,17 @@ function renderQueueUI() {
     if (titleEl) {
       titleEl.style.display = "";
       const waitLabel = isEngineRunning ? "waiting in queue" : "pending render";
-      titleEl.textContent = queuedCount > 0 ? `${queuedCount} file(s) ${failedCount ? `(${failedCount} failed, hit ▶ Run to retry)` : waitLabel}${pendingEtaStr}` : "Idle • All files up-to-date";
+      const vlmHero = vlmC.rendering > 0 ? "🤖 Running local VLM Critique (GPU idle)..." : `🤖 ${vlmC.total} VLM check(s) queued (runs automatically when GPU idle)`;
+      titleEl.textContent = queuedCount > 0 ? `${queuedCount} file(s) ${failedCount ? `(${failedCount} failed, hit ▶ Run to retry)` : waitLabel}${pendingEtaStr}` : (vlmC.total > 0 ? vlmHero : "Idle • All files up-to-date");
     }
     if (detailsEl) {
-      detailsEl.style.display = "flex";
-      detailsEl.style.marginTop = "2px";
+      detailsEl.style.display = "flex"; detailsEl.style.marginTop = "2px";
       const qWord = isEngineRunning ? "Queued" : "Pending";
       const qBreakdown = renderingCount > 0 ? `${renderingCount} Rendering + ${queuedOnlyCount} Queued` : `${queuedCount} ${qWord}`;
       const cloudItems = queue.filter((x) => (x.status === "queued" || x.status === "rendering") && (x.backend === "fal" || x.backend === "minimax"));
-      const cloudCostSum = cloudItems.reduce((s, x) => s + (Number(x.estimated_cost_usd) || 0), 0);
-      const cloudStr = cloudItems.length ? ` • ☁️ Cloud Est: ~$${cloudCostSum.toFixed(2)}` : "";
-      detailsEl.innerHTML = `<span id="queueStatsSummary">${totalCount} Total Passes • ${qBreakdown}${pendingEtaStr}${cloudStr} • ${doneCount} Finished • ${skippedCount} Up-to-date</span>`;
+      const cloudStr = cloudItems.length ? ` • ☁️ Cloud Est: ~$${cloudItems.reduce((s, x) => s + (Number(x.estimated_cost_usd) || 0), 0).toFixed(2)}` : "";
+      const vlmStr = vlmC.total ? ` • 🤖 ${vlmC.total} VLM` : "";
+      detailsEl.innerHTML = `<span id="queueStatsSummary">${totalCount} Total Passes • ${qBreakdown}${pendingEtaStr}${cloudStr}${vlmStr} • ${doneCount} Finished • ${skippedCount} Up-to-date</span>`;
     }
     if (timerEl) timerEl.style.display = "none";
     if (progContainer) progContainer.style.display = "none";
@@ -256,17 +243,14 @@ function renderQueueUI() {
   const movableUnits = allUnits.filter((u) => !u.some((x) => x.status === "rendering") && u.some((x) => x.status === "queued"));
 
   // Filter items
-  const filter = state.queueFilter || "queued";
-  const isDoneFilter = filter === "completed";
-  const showActions = filter === "queued";
-  const showReason = filter !== "completed";
-
+  const filter = state.queueFilter || "queued", isDoneFilter = filter === "completed", showActions = filter === "queued", showReason = filter !== "completed";
   let filtered = isDoneFilter ? doneItems : orderedQueue.filter((t) => {
     if (filter === "all") return true;
     if (filter === "queued") return t.status === "queued" || t.status === "rendering" || t.status === "failed";
     if (filter === "completed") return t.status === "completed";
     return true;
   });
+  if (!isDoneFilter && window.mergeCritiqueRowsForDisplay) filtered = window.mergeCritiqueRowsForDisplay(filtered, filter);
 
   if (isDoneFilter) {
     filtered = [...filtered].sort((a, b) => {
@@ -309,7 +293,7 @@ function renderQueueUI() {
       <th style="padding: 6px 0; width: 28px; text-align: center; color: var(--text-muted);" title="Drag row to reorder queue">⠿</th>
       <th data-sort="scene" style="padding: 6px 10px; width: ${fnColWidth}px; color: var(--text-muted);" title="Click to sort by scene order in video">File to Render<span class="qsort-ind"></span></th>
       <th data-sort="engine" style="padding: 6px 8px; width: 118px; color: var(--text-muted);" title="Click to sort by engine">Engine<span class="qsort-ind"></span></th>
-      <th style="padding: 6px 8px; width: ${modelColWidth}px; color: var(--text-muted);">Model</th>
+      <th data-sort="model" style="padding: 6px 8px; width: ${modelColWidth}px; color: var(--text-muted);" title="Click to sort by render model (minimizes Wan2GP model reloads)">Model<span class="qsort-ind"></span></th>
       <th data-sort="length" style="padding: 6px 10px; width: ${lenColWidth}px; color: var(--text-muted);" title="Click to sort by clip duration">Length<span class="qsort-ind"></span></th>
       ${!isDoneFilter ? `<th style="padding: 6px 8px; width: ${estColWidth}px; color: var(--text-muted);">Est / Cost</th>` : ''}
       <th style="padding: 6px 10px; width: 95px; color: var(--text-muted);">Status</th>
@@ -330,44 +314,49 @@ function renderQueueUI() {
 
   tbody.innerHTML = filtered
     .map((t) => {
+      const isCrit = t.stage === "critique";
       const isRendering = t.status === "rendering", isCompleted = t.status === "completed", isQueued = t.status === "queued", isFailed = t.status === "failed";
       let statusBadge = `<span style="background: rgba(100, 116, 139, 0.15); color: #94a3b8; padding: 2px 8px; border-radius: 4px;">⏩ Skipped</span>`;
-      if (isRendering) statusBadge = `<span class="active-row-progress-badge" style="background: rgba(56, 189, 248, 0.2); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.4); padding: 2px 8px; border-radius: 4px; font-weight: 600; white-space: nowrap;">⚡ Rendering</span>`;
-      else if (isQueued) statusBadge = `<span style="background: rgba(245, 158, 11, ${isEngineRunning ? '0.15' : '0.12'}); color: #f59e0b; border: 1px solid rgba(245, 158, 11, 0.3); padding: 2px 8px; border-radius: 4px; font-weight: 600;">⏳ ${isEngineRunning ? 'Queued' : 'Pending'}</span>`;
+      if (isCrit && isRendering) statusBadge = `<span style="background: rgba(168, 85, 247, 0.2); color: #c084fc; border: 1px solid rgba(168, 85, 247, 0.4); padding: 2px 8px; border-radius: 4px; font-weight: 600; white-space: nowrap;">🤖 Running</span>`;
+      else if (isRendering) statusBadge = `<span class="active-row-progress-badge" style="background: rgba(56, 189, 248, 0.2); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.4); padding: 2px 8px; border-radius: 4px; font-weight: 600; white-space: nowrap;">⚡ Rendering</span>`;
+      else if (isQueued) statusBadge = `<span style="background: rgba(245, 158, 11, ${isEngineRunning ? '0.15' : '0.12'}); color: #f59e0b; border: 1px solid rgba(245, 158, 11, 0.3); padding: 2px 8px; border-radius: 4px; font-weight: 600;">⏳ ${(isEngineRunning || vlmC.rendering > 0) ? 'Queued' : 'Pending'}</span>`;
       else if (isCompleted) statusBadge = `<span style="background: rgba(16, 185, 129, 0.15); color: #10b981; border: 1px solid rgba(16, 185, 129, 0.3); padding: 2px 8px; border-radius: 4px; font-weight: 600;">✅ Done</span>`;
       else if (isFailed) statusBadge = `<span style="background: rgba(239, 68, 68, 0.2); color: #ef4444; border: 1px solid rgba(239, 68, 68, 0.4); padding: 2px 8px; border-radius: 4px; font-weight: 600;" title="${escapeHtml(t.error || t.reason || "Render failed")}">❌ Failed</span>`;
 
-      const rowStyle = isRendering ? "background: rgba(56, 189, 248, 0.1); border-left: 3px solid #38bdf8;" : "border-bottom: 1px solid rgba(255, 255, 255, 0.04);";
+      const rowStyle = isRendering ? (isCrit ? "background: rgba(168, 85, 247, 0.08); border-left: 3px solid #a855f7;" : "background: rgba(56, 189, 248, 0.1); border-left: 3px solid #38bdf8;") : "border-bottom: 1px solid rgba(255, 255, 255, 0.04);";
       const scMatch = state.projectData?.scenes?.find((s) => s.id === t.scene_id);
       const durSec = t.duration != null ? Number(t.duration) : (scMatch ? Number(scMatch.end - scMatch.start) : 0);
-      const lenStr = (t.stage === "anchor" || /\.(jpg|jpeg|png|webp)$/i.test(t.filename || "")) ? "1 img" : (durSec > 0 ? `${durSec.toFixed(1)}s` : "—");
-      const _qEst = (!isDoneFilter && !isCompleted) ? window.resolveQueueItemEstimate?.(t, scMatch, isRendering) : null;
+      const lenStr = isCrit ? `${t.checks_count || 0} chk` : ((t.stage === "anchor" || /\.(jpg|jpeg|png|webp)$/i.test(t.filename || "")) ? "1 img" : (durSec > 0 ? `${durSec.toFixed(1)}s` : "—"));
+      const _qEst = (!isCrit && !isDoneFilter && !isCompleted) ? window.resolveQueueItemEstimate?.(t, scMatch, isRendering) : null;
       const estStr = _qEst ? _qEst.str : (!isDoneFilter && !isCompleted ? (isRendering ? (t.estimated_remaining_str || t.estimated_str || "") : (t.estimated_str || "")) : "");
       const cloudTitle = escapeHtml((t.fal_endpoint || "fal.ai") + (Array.isArray(t.fal_notes) && t.fal_notes.length ? " — " + t.fal_notes.join("; ") : ""));
-      const estBadge = (!isDoneFilter && !isCompleted)
-        ? ((t.backend === "fal" || t.backend === "minimax")
-          ? `${estStr ? `<span style="color:#a78bfa;font-size:10px;">~${escapeHtml(estStr)}${isRendering ? " rem" : ""}</span> ` : ""}<span style="color:${t.backend === "minimax" ? "#c084fc" : "#38bdf8"};font-size:10px;background:${t.backend === "minimax" ? "rgba(168,85,247,0.16)" : "rgba(56,189,248,0.14)"};padding:1px 5px;border-radius:3px;" title="${cloudTitle}">${t.backend === "minimax" ? "🎥" : "☁️"} ${escapeHtml(t.cost_str || t.backend)}${t.auto_chunks > 1 ? ` · ${escapeHtml(t.auto_chunks)}x` : ""}</span>`
-          : (estStr ? `<span style="color: ${(_qEst ? _qEst.isSplit : t.is_split_window) ? "#f59e0b" : "#38bdf8"}; font-size: 10px;" title="Est. Render Time: ~${escapeHtml(estStr)} (${escapeHtml(_qEst?.frames || t.frames || t.quantized_frames || "")}f${t.resolution ? `, ${escapeHtml(t.resolution)}` : ""}, ${escapeHtml(_qEst?.regime || t.regime || "fast_vram")})">~${escapeHtml(estStr)}${isRendering ? " rem" : ""}${(_qEst ? _qEst.isSplit : t.is_split_window) ? "⚠️" : ""}</span>` : '<span style="color:#64748b;font-size:10px;">—</span>'))
-        : '<span style="color:#64748b;font-size:10px;">—</span>';
+      const estBadge = isCrit
+        ? `<span style="color:#a78bfa;font-size:10px;" title="Estimated local VLM check duration">${escapeHtml(estStr || "~10s")}</span>`
+        : ((!isDoneFilter && !isCompleted)
+          ? ((t.backend === "fal" || t.backend === "minimax")
+            ? `${estStr ? `<span style="color:#a78bfa;font-size:10px;">~${escapeHtml(estStr)}${isRendering ? " rem" : ""}</span> ` : ""}<span style="color:${t.backend === "minimax" ? "#c084fc" : "#38bdf8"};font-size:10px;background:${t.backend === "minimax" ? "rgba(168,85,247,0.16)" : "rgba(56,189,248,0.14)"};padding:1px 5px;border-radius:3px;" title="${cloudTitle}">${t.backend === "minimax" ? "🎥" : "☁️"} ${escapeHtml(t.cost_str || t.backend)}${t.auto_chunks > 1 ? ` · ${escapeHtml(t.auto_chunks)}x` : ""}</span>`
+            : (estStr ? `<span style="color: ${(_qEst ? _qEst.isSplit : t.is_split_window) ? "#f59e0b" : "#38bdf8"}; font-size: 10px;" title="Est. Render Time: ~${escapeHtml(estStr)} (${escapeHtml(_qEst?.frames || t.frames || t.quantized_frames || "")}f${t.resolution ? `, ${escapeHtml(t.resolution)}` : ""}, ${escapeHtml(_qEst?.regime || t.regime || "fast_vram")})">~${escapeHtml(estStr)}${isRendering ? " rem" : ""}${(_qEst ? _qEst.isSplit : t.is_split_window) ? "⚠️" : ""}</span>` : '<span style="color:#64748b;font-size:10px;">—</span>'))
+          : '<span style="color:#64748b;font-size:10px;">—</span>');
       const completedStr = isCompleted ? escapeHtml(formatCompletedAt(t.completed_at)) : (isRendering ? '<span style="color: #38bdf8;">Rendering...</span>' : "—");
       const elapsedStr = isCompleted ? escapeHtml(formatElapsed(t.elapsed)) : (isRendering && t.elapsed ? escapeHtml(formatElapsed(t.elapsed)) : "—");
       const shortReason = escapeHtml(window.formatQueueChunkReason ? window.formatQueueChunkReason(t.reason, t, formatQueueReason) : formatQueueReason(t.reason)), targetId = escapeHtml(t.filename || t.id || t.output_filename || "");
       const escFn = escapeHtml(t.filename || t.output_filename || "");
 
-      const curUnit = allUnits.find((u) => u.includes(t)), movIdx = isQueued ? movableUnits.indexOf(curUnit) : -1;
+      const curUnit = isCrit ? null : allUnits.find((u) => u.includes(t)), movIdx = (!isCrit && isQueued) ? movableUnits.indexOf(curUnit) : -1;
       const canUp = movIdx > 0, canDown = movIdx > -1 && movIdx < movableUnits.length - 1;
       const isCoupled = curUnit && curUnit.filter((x) => x.status === "queued").length > 1;
       const isLockedToP1 = isQueued && movIdx === -1 && curUnit && curUnit.some((x) => x.status === "rendering");
-      const canDrag = isQueued && !isRendering && !isLockedToP1;
+      const canDrag = !isCrit && isQueued && !isRendering && !isLockedToP1;
       const gripTitle = isCoupled ? 'Drag Scene (Pass 1 & 2 coupled)' : 'Drag to reorder';
-      const gripIcon = isRendering ? '<span style="color: #38bdf8; font-size: 11px;" title="Actively rendering (pinned)">⚡</span>' : (isLockedToP1 ? '<span style="color: #f59e0b; font-size: 11px;" title="Locked to actively rendering Pass 1">🔒</span>' : (canDrag ? `<span class="queue-drag-grip" title="${gripTitle}" style="color: var(--text-muted); font-size: 13px;">⠿</span>` : '<span style="color: var(--text-muted); font-size: 10px; opacity: 0.25;">—</span>'));
+      const gripIcon = isCrit ? `<span style="color:#a78bfa;font-size:11px;" title="Auto VLM Critique (runs when GPU idle)">${isRendering ? "🤖" : "🔍"}</span>` : (isRendering ? '<span style="color: #38bdf8; font-size: 11px;" title="Actively rendering (pinned)">⚡</span>' : (isLockedToP1 ? '<span style="color: #f59e0b; font-size: 11px;" title="Locked to actively rendering Pass 1">🔒</span>' : (canDrag ? `<span class="queue-drag-grip" title="${gripTitle}" style="color: var(--text-muted); font-size: 13px;">⠿</span>` : '<span style="color: var(--text-muted); font-size: 10px; opacity: 0.25;">—</span>')));
       const gripCol = `<td class="queue-drag-grip-cell" style="padding: 6px 0; width: 28px; text-align: center; cursor: ${canDrag ? 'grab' : 'default'}; user-select: none;">${gripIcon}</td>`;
 
       const upTitle = isLockedToP1 ? "Locked to actively rendering Pass 1" : (isCoupled ? "Move Scene (Pass 1 & 2) Up" : "Move Up");
       const downTitle = isLockedToP1 ? "Locked to actively rendering Pass 1" : (isCoupled ? "Move Scene (Pass 1 & 2) Down" : "Move Down");
 
       let actionsHtml = `<div style="display: flex; justify-content: center; align-items: center;"><button type="button" class="btn-queue-action btn-queue-add" data-id="${targetId}" title="Add to Queue" style="padding: 1px 6px; font-size: 10px; cursor: pointer; background: rgba(255,255,255,0.06); border: 1px solid var(--border); border-radius: 3px; color: var(--text-muted);">➕ Queue</button></div>`;
-      if (isRendering) actionsHtml = `<span style="color: #38bdf8; font-size: 10px; font-weight: 600;">Active</span>`;
+      if (isCrit && window.renderCritiqueQueueActions) actionsHtml = window.renderCritiqueQueueActions(t);
+      else if (isRendering) actionsHtml = `<span style="color: #38bdf8; font-size: 10px; font-weight: 600;">Active</span>`;
       else if (isQueued || isFailed) {
         const delBtn = `<button type="button" class="btn-queue-action btn-queue-del" data-id="${targetId}" title="Remove from Queue" style="padding: 1px 4px; font-size: 11px; background: transparent; border: 1px solid rgba(239,68,68,0.3); border-radius: 3px; cursor: pointer; color: #ef4444;">🗑️</button>`;
         const leadBtns = isQueued
@@ -379,16 +368,16 @@ function renderQueueUI() {
       const timeCols = isDoneFilter ? `<td style="padding: 6px 10px; width: 140px; color: var(--text-muted); font-family: monospace; white-space: nowrap;">${completedStr}</td><td style="padding: 6px 10px; width: 85px; color: var(--text-muted); font-family: monospace; white-space: nowrap;">${elapsedStr}</td>` : "";
       const reasonCol = showReason ? `<td style="padding: 6px 10px; width: ${reasonColWidth}px; color: var(--text-muted); font-size: 10px; white-space: nowrap;"><span title="${shortReason}">${shortReason}</span></td>` : "";
       const actionsCol = showActions ? `<td style="padding: 6px 10px; width: 90px; text-align: center; white-space: nowrap;">${actionsHtml}</td>` : "";
-
-      const escModel = escapeHtml(getModelStr(t)), unitSid = t.stage === "anchor" ? (t.output_filename || t.scene_id || "") : (t.scene_id || "");
-      return `<tr data-id="${targetId}" data-unit-sid="${escapeHtml(String(unitSid).toUpperCase())}" data-is-queued="${isQueued ? '1' : '0'}" data-is-rendering="${isRendering ? '1' : '0'}" draggable="${canDrag ? 'true' : 'false'}" style="${rowStyle}; user-select: none;">
+      const escModel = escapeHtml(getModelStr(t)), unitSid = isCrit ? `VLM:${t.scene_id || ""}` : (t.stage === "anchor" ? (t.output_filename || t.scene_id || "") : (t.scene_id || ""));
+      const engCell = (isCrit && window.renderCritiqueEngineCell) ? window.renderCritiqueEngineCell(t) : (window.renderQueueEngineCell ? window.renderQueueEngineCell(t) : `<td style="padding: 6px 8px; width: 118px;">${escapeHtml(t.backend || "local")}</td>`);
+      return `<tr data-id="${targetId}" data-unit-sid="${escapeHtml(String(unitSid).toUpperCase())}" data-is-queued="${(isQueued && !isCrit) ? '1' : '0'}" data-is-rendering="${(isRendering && !isCrit) ? '1' : '0'}" draggable="${canDrag ? 'true' : 'false'}" style="${rowStyle}; user-select: none;">
         ${gripCol}
-        <td style="padding: 6px 10px; width: ${fnColWidth}px; font-weight: 500;"><div style="color: ${isRendering ? "#38bdf8" : isCompleted ? "#10b981" : "var(--text-main)"}; font-family: monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${escFn}">${escFn}${window.renderQueueChainBadge ? window.renderQueueChainBadge(t) : ""}</div>${window.renderQueueRowSubline ? window.renderQueueRowSubline(t) : ""}</td>
-        ${window.renderQueueEngineCell ? window.renderQueueEngineCell(t) : `<td style="padding: 6px 8px; width: 118px;">${escapeHtml(t.backend || "local")}</td>`}
+        <td style="padding: 6px 10px; width: ${fnColWidth}px; font-weight: 500;"><div style="color: ${isRendering ? "#38bdf8" : isCompleted ? "#10b981" : "var(--text-main)"}; font-family: monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${escFn}">${escFn}${(!isCrit && window.renderQueueChainBadge) ? window.renderQueueChainBadge(t) : ""}</div>${(!isCrit && window.renderQueueRowSubline) ? window.renderQueueRowSubline(t) : ""}</td>
+        ${engCell}
         <td style="padding: 6px 8px; width: ${modelColWidth}px;"><div style="color: #7dd3fc; font-size: 10px; font-family: monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${escModel}">${escModel}</div></td>
         <td style="padding: 6px 10px; width: ${lenColWidth}px; color: var(--text-muted); font-family: monospace; white-space: nowrap;">${lenStr}</td>
         ${!isDoneFilter ? `<td class="queue-est-col" style="padding: 6px 8px; width: ${estColWidth}px; font-family: monospace;">${estBadge}</td>` : ''}
-        <td style="padding: 6px 10px; width: 95px; white-space: nowrap;">${window.renderQueueChunkStatusBadge ? window.renderQueueChunkStatusBadge(t, statusBadge) : statusBadge}</td>
+        <td style="padding: 6px 10px; width: 95px; white-space: nowrap;">${((!isCrit && window.renderQueueChunkStatusBadge) ? window.renderQueueChunkStatusBadge(t, statusBadge) : statusBadge) + (window.renderCritiqueBadge ? window.renderCritiqueBadge(t) : "")}</td>
         ${timeCols}${reasonCol}${actionsCol}<td style="width: auto;"></td>
       </tr>`;
     })
@@ -608,6 +597,8 @@ function initLogStream() {
         if (data.text.includes("[MASTER_ERROR]")) { window.handleMasterStitchSSE?.(data.text); showToast("❌ Master video restitch failed. See terminal logs.", 6000); return; }
         if (data.text.includes("[ANCHORS_UPDATED]")) { showToast("🎨 Anchor image updated!"); refreshProjectAssets(true); return; }
         if (data.text.includes("[CHUNKS_UPDATED]")) { window.handleChunksUpdatedSSE?.(data.text); return; }
+        if (data.text.includes("[CRITIQUE_") && window.handleCritiqueSSE?.(data.text)) { if (data.text.includes("[CRITIQUE_UPDATED]") || data.text.includes("[CRITIQUE_VLM_START]")) return; }
+        if (data.text.includes("[AGENT_WAKE_STATE]") && window.handleAgentWakeSSE?.(data.text)) return;
         if (data.text.includes("[UPSCALE_DONE]") || data.text.includes("[REPAIR_LIPSYNC_DONE]")) { window.handleCompletedAssetSSE?.(data.text.includes("[UPSCALE_DONE]") ? "[UPSCALE_DONE]" : "[REPAIR_LIPSYNC_DONE]", data.text); return; }
         const queueIdx = data.text.indexOf("[QUEUE_");
         if (queueIdx !== -1) {

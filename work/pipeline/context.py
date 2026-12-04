@@ -499,6 +499,8 @@ class ProjectContext:
                 elif updated_keys and sec != "trim_cache": tgt.update(src)
                 elif not updated_keys and isinstance(disk.get(sec), dict):
                     for k, v in disk[sec].items(): tgt.setdefault(k, v)
+            if out.get("tasks") or isinstance(out.get("task_hashes"), dict):
+                out["tasks"] = out["task_hashes"] = dict(out.get("tasks") or out.get("task_hashes") or {})
             atomic_write_json(self.state_hash_file, out)
             if alt != self.state_hash_file and alt.is_file(): atomic_write_json(alt, out)
 

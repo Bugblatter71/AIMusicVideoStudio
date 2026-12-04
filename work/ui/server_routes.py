@@ -32,20 +32,26 @@ except ImportError:
 
 try:
     from server_chain import handle_chain_get, handle_chain_post
+    from server_critique import attach_critique_badges, get_vlm_queue_items, handle_critique_get, handle_critique_post, maybe_kick_idle_vlm_drain
+    from server_agent_wake import handle_agent_wake_get, handle_agent_wake_post
     from server_fal import handle_fal_get, handle_fal_post, patch_models_payload
     from server_engine_io import load_persisted_max_parallel, norm_engine, parse_valid_engine, requeue_failed_items, reset_session_blocks_for_items
-    from server_security import read_json_dict, resolve_config_in_project_safe, resolve_project_dir_safe
+    from server_security import maybe_send_cfg_mtime_header, read_json_dict, resolve_config_in_project_safe, resolve_project_dir_safe, track_request_cfg_mtime
 except ImportError:
     try:
         from work.ui.server_chain import handle_chain_get, handle_chain_post
+        from work.ui.server_critique import attach_critique_badges, get_vlm_queue_items, handle_critique_get, handle_critique_post, maybe_kick_idle_vlm_drain
+        from work.ui.server_agent_wake import handle_agent_wake_get, handle_agent_wake_post
         from work.ui.server_fal import handle_fal_get, handle_fal_post, patch_models_payload
         from work.ui.server_engine_io import load_persisted_max_parallel, norm_engine, parse_valid_engine, requeue_failed_items, reset_session_blocks_for_items
-        from work.ui.server_security import read_json_dict, resolve_config_in_project_safe, resolve_project_dir_safe
+        from work.ui.server_security import maybe_send_cfg_mtime_header, read_json_dict, resolve_config_in_project_safe, resolve_project_dir_safe, track_request_cfg_mtime
     except ImportError:
         from ui.server_chain import handle_chain_get, handle_chain_post
+        from ui.server_critique import attach_critique_badges, get_vlm_queue_items, handle_critique_get, handle_critique_post, maybe_kick_idle_vlm_drain
+        from ui.server_agent_wake import handle_agent_wake_get, handle_agent_wake_post
         from ui.server_fal import handle_fal_get, handle_fal_post, patch_models_payload
         from ui.server_engine_io import load_persisted_max_parallel, norm_engine, parse_valid_engine, requeue_failed_items, reset_session_blocks_for_items
-        from ui.server_security import read_json_dict, resolve_config_in_project_safe, resolve_project_dir_safe
+        from ui.server_security import maybe_send_cfg_mtime_header, read_json_dict, resolve_config_in_project_safe, resolve_project_dir_safe, track_request_cfg_mtime
 
 
 def _srv():
@@ -71,6 +77,7 @@ def _require_project(handler, srv, slug: str | None, config_name: str | None = N
     if cfg is None:
         handler.send_error_json(f"Project config not found in '{slug}'", status=HTTPStatus.NOT_FOUND)
         return None, None
+    handler._req_cfg_file = cfg
     return pdir, cfg
 
 
@@ -90,6 +97,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+        maybe_send_cfg_mtime_header(self, status)
         self.end_headers()
         self.wfile.write(body)
 
@@ -108,77 +116,35 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
-        # 1. API: List Projects
-        if path == "/api/projects":
-            self.handle_list_projects()
-            return
-
-        # 2. API: Project Details & Queue
+        if path == "/api/projects": self.handle_list_projects(); return
         if path.startswith("/api/project/") and path.endswith("/queue"):
-            slug = unquote(path[len("/api/project/"): -len("/queue")].strip("/"))
-            self.handle_get_project_queue(slug)
-            return
-
-        # 2b. API: Project Characters & Scene Chunks
-        if handle_chain_get and handle_chain_get(self, srv, path, parsed, _require_project):
-            return
+            self.handle_get_project_queue(unquote(path[len("/api/project/"): -len("/queue")].strip("/"))); return
+        if handle_chain_get and handle_chain_get(self, srv, path, parsed, _require_project): return
+        if handle_critique_get and handle_critique_get(self, srv, path, parsed, _require_project): return
         if path.startswith("/api/project/") and path.endswith("/characters"):
             slug = unquote(path[len("/api/project/"): -len("/characters")].strip("/"))
-            try:
-                from pipeline.characters import handle_characters_api
-            except ImportError:
-                from work.pipeline.characters import handle_characters_api
-            handle_characters_api(self, "get_characters", slug=slug)
-            return
-
+            try: from pipeline.characters import handle_characters_api
+            except ImportError: from work.pipeline.characters import handle_characters_api
+            handle_characters_api(self, "get_characters", slug=slug); return
         if path.startswith("/api/project/") and path.endswith("/waveform"):
             slug = unquote(path[len("/api/project/"): -len("/waveform")].strip("/"))
-            cfg_n = parse_qs(parsed.query).get("config", [None])[0]
             try: from work.ui import server_media
             except ImportError: import server_media
-            server_media.handle_get_waveform(self, srv, slug, config_name=cfg_n)
-            return
-
+            server_media.handle_get_waveform(self, srv, slug, config_name=parse_qs(parsed.query).get("config", [None])[0]); return
         if path.startswith("/api/project/"):
             slug = unquote(path[len("/api/project/"):].strip("/"))
-            config_name = parse_qs(parsed.query).get("config", [None])[0]
-            self.handle_get_project(slug, config_name=config_name)
-            return
-
-        # 3. API: Model Profiles
-        if path == "/api/models":
-            self.handle_get_models()
-            return
-
-        # 3b. API: Dummy Render Mode & fal.ai Status
-        if path == "/api/settings/dummy_mode":
-            self.send_json({"success": True, "dummy_render": getattr(srv, "dummy_render_mode", False)})
-            return
-        if handle_fal_get and handle_fal_get(self, path, parsed):
-            return
-
-        # 3c. API: Takes & Checkpoints
+            self.handle_get_project(slug, config_name=parse_qs(parsed.query).get("config", [None])[0]); return
+        if path == "/api/models": self.handle_get_models(); return
+        if path == "/api/settings/dummy_mode": self.send_json({"success": True, "dummy_render": getattr(srv, "dummy_render_mode", False)}); return
+        if handle_agent_wake_get and handle_agent_wake_get(self, srv, path, parsed): return
+        if handle_fal_get and handle_fal_get(self, path, parsed): return
         for pfx, act in (("/api/takes/", "get_takes"), ("/api/checkpoints/", "get_checkpoints"), ("/api/vault/stats/", "get_vault_stats")):
             if path.startswith(pfx):
                 if handle_takes_api: handle_takes_api(self, act, path=path)
                 return
-
-        # 4. API: Render Status
-        if path == "/api/render/status":
-            self.send_json(srv.get_multi_engine_render_status(srv))
-            return
-
-        # 5. API: Log Stream (Server-Sent Events)
-        if path == "/api/render/events":
-            self.handle_sse_stream()
-            return
-
-        # 6. Media Streaming (Audio, Video, Images with Range support)
-        if path.startswith("/media/"):
-            self.handle_media_stream(path[len("/media/"):])
-            return
-
-        # 7. Static UI Files
+        if path == "/api/render/status": self.send_json(srv.get_multi_engine_render_status(srv)); return
+        if path == "/api/render/events": self.handle_sse_stream(); return
+        if path.startswith("/media/"): self.handle_media_stream(path[len("/media/"):]); return
         self.handle_static_file(path)
 
     def do_POST(self):
@@ -194,6 +160,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if json_err:
             self.send_error_json(json_err, status=HTTPStatus.BAD_REQUEST)
             return
+        track_request_cfg_mtime(self, srv, path, body)
 
         # Create new project
         if path == "/api/projects/new":
@@ -239,7 +206,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return
 
         # Takes & Checkpoints & fal.ai Actions
+        if handle_agent_wake_post and handle_agent_wake_post(self, srv, path, body):
+            return
         if handle_fal_post and handle_fal_post(self, path, body):
+            return
+        if handle_critique_post and handle_critique_post(self, srv, path, body, _require_project):
             return
         if path == "/api/takes/import":
             if handle_import_clip_http:
@@ -559,8 +530,19 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 jsons = [j for j in sorted(proj_dir.glob("*.json")) if not j.name.startswith("state_hashes")]
                 target_json = jsons[-1] if jsons else proj_dir / f"{proj_dir.name}.json"
 
+            qs_put = parse_qs(parsed.query)
+            exp_mt_raw = qs_put.get("expected_mtime", [None])[0] or self.headers.get("X-Expected-Mtime")
+            if exp_mt_raw is not None and target_json.is_file():
+                try:
+                    cur_mt = round(target_json.stat().st_mtime, 6)
+                    if abs(cur_mt - float(exp_mt_raw)) > 0.05:
+                        self.send_json({"error": "Project JSON updated on disk since loaded. Reload before saving.", "conflict": True, "current_mtime": cur_mt}, status=HTTPStatus.CONFLICT)
+                        return
+                except (TypeError, ValueError):
+                    pass
+
             try:
-                purged_ids = save_project_json_with_purge(srv, proj_dir, target_json, slug, body, parse_qs(parsed.query)) if save_project_json_with_purge else []
+                purged_ids = save_project_json_with_purge(srv, proj_dir, target_json, slug, body, qs_put) if save_project_json_with_purge else []
                 queue = None
                 try:
                     queue = srv.compute_fast_project_queue(slug, force_recheck=False)
@@ -569,7 +551,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         srv.wake_enabled_engine_workers(srv, slug)
                 except Exception:
                     pass
-                self.send_json({"success": True, "slug": slug, "saved": str(target_json.name), "purged_scene_ids": purged_ids, "queue": queue, "done_queue": srv.get_done_queue_history(srv, slug, queue)})
+                saved_mt = round(target_json.stat().st_mtime, 6) if target_json.is_file() else None
+                self.send_json({"success": True, "slug": slug, "saved": str(target_json.name), "config_mtime": saved_mt, "purged_scene_ids": purged_ids, "queue": queue, "done_queue": srv.get_done_queue_history(srv, slug, queue)})
             except Exception as e:
                 self.send_error_json(f"Failed to write file: {e}")
             return
@@ -616,11 +599,18 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
     def handle_get_project_queue(self, slug: str):
         srv = _srv()
-        if not _require_project(self, srv, slug, need_cfg=False)[0]:
+        p_dir, _ = _require_project(self, srv, slug, need_cfg=False)
+        if not p_dir:
             return
         queue = srv.compute_fast_project_queue(slug)
         eng_status = srv.read_project_engine_status(slug)
-        self.send_json({"success": True, "slug": slug, "queue": queue, "done_queue": srv.get_done_queue_history(srv, slug, queue), "engine_status": eng_status})
+        done_q = srv.get_done_queue_history(srv, slug, queue)
+        if attach_critique_badges:
+            attach_critique_badges(srv, slug, queue, done_q)
+        vlm_q = get_vlm_queue_items(srv, slug) if get_vlm_queue_items else []
+        if vlm_q and maybe_kick_idle_vlm_drain:
+            maybe_kick_idle_vlm_drain(srv, p_dir, slug, vlm_q=vlm_q)
+        self.send_json({"success": True, "slug": slug, "queue": queue, "done_queue": done_q, "vlm_queue": vlm_q, "engine_status": eng_status})
 
     def handle_get_project(self, slug: str, config_name: str | None = None):
         srv = _srv()
@@ -707,6 +697,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         self.send_json({
             "slug": slug,
             "config_file": cfg_file.name,
+            "config_mtime": round(cfg_file.stat().st_mtime, 6) if cfg_file.is_file() else None,
             "data": data,
             "assets": {
                 "anchors": existing_anchors,
@@ -751,7 +742,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         last_seen_seq = 0
         for seq, line in existing:
             last_seen_seq = seq
-            if (seq <= run_floor and any(tok in line for tok in ("[QUEUE_ACTIVE]", "[QUEUE_PROGRESS]", "[QUEUE_DONE]", "[QUEUE_FAIL]", "[QUEUE_CANCEL]", "[QUEUE_SKIP]"))) or any(tok in line for tok in ("[ANCHORS_UPDATED]", "[MASTER_UPDATED]", "[MASTER_LOCKED]", "[MASTER_ERROR]", "[MASTER_STITCH_", "[UPSCALE_DONE]", "[REPAIR_LIPSYNC_DONE]")):
+            if (seq <= run_floor and any(tok in line for tok in ("[QUEUE_ACTIVE]", "[QUEUE_PROGRESS]", "[QUEUE_DONE]", "[QUEUE_FAIL]", "[QUEUE_CANCEL]", "[QUEUE_SKIP]"))) or any(tok in line for tok in ("[ANCHORS_UPDATED]", "[MASTER_UPDATED]", "[MASTER_LOCKED]", "[MASTER_ERROR]", "[MASTER_STITCH_", "[UPSCALE_DONE]", "[REPAIR_LIPSYNC_DONE]", "[CRITIQUE_UPDATED]", "[CRITIQUE_VLM_START]", "[AGENT_WAKE_STATE]")):
                 continue
             ev_slug = seq_slugs.get(seq)
             payload = json.dumps({"text": line, "done": False, **({"slug": ev_slug} if ev_slug else {})})

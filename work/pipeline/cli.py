@@ -508,8 +508,8 @@ def _run_upscale_cli(args: list[str]) -> bool:
     return True
 
 
-def main():
-    args = sys.argv[1:]
+def run_pipeline_command(args: list[str], router_factory=None) -> None:
+    """Executes one CLI pipeline invocation, optionally reusing a persistent `router_factory(ctx)`."""
     for i, a in enumerate(args):
         if a.lower() in ("--new", "new", "--init", "init"):
             force = any(x.lower() in ("--force", "-f") for x in args)
@@ -550,7 +550,8 @@ def main():
 
     print(f"[Config] Loaded project '{ctx.project_name}' from: {ctx.json_path}", flush=True)
     state = ctx.load_state_hashes()
-    lazy_session = SessionRouter(ctx)
+    own_router = router_factory is None
+    lazy_session = SessionRouter(ctx) if own_router else router_factory(ctx)
 
     if sync_only:
         run_stage1_anchors(ctx, lazy_session, state, [], sync_only=True)
@@ -654,4 +655,14 @@ def main():
             write_engine_status(ctx, {"state": "idle"}, backend=getattr(ctx, "cli_backend", "") or None)
         print(f"\nPipeline finished in {(time.time() - t_start) / 60:.1f} minutes.", flush=True)
     finally:
-        lazy_session.close()
+        if own_router:
+            lazy_session.close()
+
+
+def main():
+    args = sys.argv[1:]
+    if "--local-worker" in args:
+        from .local_worker import run_local_worker_loop
+        run_local_worker_loop(run_args_fn=run_pipeline_command)
+        return
+    run_pipeline_command(args)

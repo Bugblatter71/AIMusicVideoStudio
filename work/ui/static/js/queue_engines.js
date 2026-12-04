@@ -16,10 +16,8 @@ function normQueueEngine(raw) {
 }
 
 function clampEngineParallel(b, rawVal) {
-  const hi = window.ENGINE_META[normQueueEngine(b)]?.max || 1;
-  const n = parseInt(rawVal, 10);
-  if (!Number.isFinite(n) || n < 1) return 1;
-  return Math.min(hi, n);
+  const hi = window.ENGINE_META[normQueueEngine(b)]?.max || 1, n = parseInt(rawVal, 10);
+  return (!Number.isFinite(n) || n < 1) ? 1 : Math.min(hi, n);
 }
 
 function getEnabledEnginesMap() {
@@ -35,15 +33,8 @@ window.getEnabledEnginesMap = getEnabledEnginesMap;
 window.getMaxParallelMap = getMaxParallelMap;
 window.normQueueEngine = normQueueEngine;
 
-function _ensureActiveJobs() {
-  if (!(state.activeJobs instanceof Map)) state.activeJobs = new Map();
-  return state.activeJobs;
-}
-
-function _jobKey(backend, fn) {
-  const stem = String(fn || "").replace(/\.(mp4|jpg|png|webp)$/i, "");
-  return `${normQueueEngine(backend)}:${stem}`;
-}
+function _ensureActiveJobs() { if (!(state.activeJobs instanceof Map)) state.activeJobs = new Map(); return state.activeJobs; }
+function _jobKey(backend, fn) { return `${normQueueEngine(backend)}:${String(fn || "").replace(/\.(mp4|jpg|png|webp)$/i, "")}`; }
 
 function hasAnyOtherEngineRunning(excludeFn = "") {
   const exStem = String(excludeFn || "").replace(/\.(mp4|jpg|png|webp)$/i, "");
@@ -544,12 +535,9 @@ function initMultiEngineControls() {
 }
 
 (function () {
-  const SORT_LABELS = { scene: "🎬 Scene Order", engine: "⚙️ Engine", length: "⏱ Length" };
+  const SORT_LABELS = { scene: "🎬 Scene Order", engine: "⚙️ Engine", model: "🧩 Model", length: "⏱ Length" };
   const ENGINE_RANK = { local: 0, fal: 1, minimax: 2 };
-
-  function _passNumOf(t) {
-    return t?.pass || (/Pass1/i.test(t?.output_filename || t?.filename || "") ? 1 : (/Pass2/i.test(t?.output_filename || t?.filename || "") ? 2 : null));
-  }
+  const _passNumOf = (t) => t?.pass || (/Pass1/i.test(t?.output_filename || t?.filename || "") ? 1 : (/Pass2/i.test(t?.output_filename || t?.filename || "") ? 2 : null));
 
   function _groupUnitsForSort(queue) {
     const unitMap = new Map(), units = [];
@@ -564,8 +552,7 @@ function initMultiEngineControls() {
   }
 
   function _sceneOrderKey(unit) {
-    const t0 = unit[0] || {};
-    const sid = String(t0.scene_id || "").trim().toUpperCase();
+    const t0 = unit[0] || {}, sid = String(t0.scene_id || "").trim().toUpperCase();
     const scenes = window.state?.projectData?.scenes || [];
     const idx = sid ? scenes.findIndex((s) => String(s?.id || "").trim().toUpperCase() === sid) : -1;
     if (idx >= 0) return [0, idx, ""];
@@ -575,17 +562,43 @@ function initMultiEngineControls() {
 
   function _cmpSceneOrder(uA, uB) {
     const a = _sceneOrderKey(uA), b = _sceneOrderKey(uB);
-    if (a[0] !== b[0]) return a[0] - b[0];
-    if (a[1] !== b[1]) return a[1] - b[1];
-    return a[2] < b[2] ? -1 : (a[2] > b[2] ? 1 : 0);
+    return (a[0] - b[0]) || (a[1] - b[1]) || (a[2] < b[2] ? -1 : (a[2] > b[2] ? 1 : 0));
   }
 
   function _unitEngPair(unit) {
-    const active = unit.filter((x) => x.status === "queued" || x.status === "failed");
-    const list = active.length ? active : unit;
+    const active = unit.filter((x) => x.status === "queued" || x.status === "failed"), list = active.length ? active : unit;
     const r0 = ENGINE_RANK[normQueueEngine(list[0]?.backend_override || list[0]?.backend)] ?? 9;
-    const r1 = list[1] ? (ENGINE_RANK[normQueueEngine(list[1]?.backend_override || list[1]?.backend)] ?? 9) : r0;
-    return [r0, r1];
+    return [r0, list[1] ? (ENGINE_RANK[normQueueEngine(list[1]?.backend_override || list[1]?.backend)] ?? 9) : r0];
+  }
+
+  function _unitModelTuple(unit) {
+    const active = unit.filter((x) => x.status === "queued" || x.status === "failed"), t = (active.length ? active[0] : unit[0]) || {};
+    return [t.stage === "anchor" ? 0 : 1, ENGINE_RANK[normQueueEngine(t.backend_override || t.backend)] ?? 9,
+      String(t.fal_endpoint || t.model_type || t.model || "").trim().toLowerCase(),
+      String(t.spatial_upsampling || "").trim().toLowerCase()];
+  }
+
+  function _cmpModelOrder(uA, uB, mult) {
+    const a = _unitModelTuple(uA), b = _unitModelTuple(uB);
+    // Keep anchors ahead of dependent scenes even when reversing scene model batches.
+    if (a[0] !== b[0]) return a[0] - b[0];
+    if (a[1] !== b[1]) return (a[1] - b[1]) * mult;
+    if (a[2] !== b[2]) return (a[2] < b[2] ? -1 : 1) * mult;
+    if (a[3] !== b[3]) return (a[3] < b[3] ? -1 : 1) * mult;
+    return _cmpSceneOrder(uA, uB);
+  }
+
+  function _enforceContinueDeps(entries) {
+    for (let pass = 0; pass < entries.length; pass++) {
+      const idxMap = new Map();
+      entries.forEach((e, i) => { if (e.u[0]?.stage !== "anchor" && e.u[0]?.scene_id) idxMap.set(String(e.u[0].scene_id).trim().toUpperCase(), i); });
+      let moved = false;
+      for (let i = 0; i < entries.length; i++) {
+        const upIdx = idxMap.get(String(entries[i].u[0]?.continue_from || "").trim().toUpperCase());
+        if (upIdx !== undefined && upIdx > i) { entries.splice(upIdx, 0, entries.splice(i, 1)[0]); moved = true; break; }
+      }
+      if (!moved) break;
+    }
   }
 
   function _unitLength(unit) {
@@ -597,60 +610,45 @@ function initMultiEngineControls() {
   }
 
   function syncQueueSortUI() {
-    const st = window.state || {};
-    const sortBar = document.getElementById("queueSortControls");
-    const filter = st.queueFilter || "queued";
+    const st = window.state || {}, sortBar = document.getElementById("queueSortControls"), filter = st.queueFilter || "queued", cur = st.queueSort;
     if (sortBar) sortBar.style.display = filter === "completed" ? "none" : "inline-flex";
-    const cur = st.queueSort;
     document.querySelectorAll?.("#queueSortControls .btn-queue-sort")?.forEach((btn) => {
-      const k = btn.dataset.sort;
-      const isAct = Boolean(cur && cur.key === k);
+      const k = btn.dataset.sort, isAct = Boolean(cur && cur.key === k);
       btn.classList?.toggle("active", isAct);
       btn.textContent = `${SORT_LABELS[k] || k}${isAct ? (cur.dir === "desc" ? " ↓" : " ↑") : ""}`;
     });
     document.querySelectorAll?.("#queueTableHead th[data-sort]")?.forEach((th) => {
-      const k = th.dataset.sort;
-      const isAct = Boolean(cur && cur.key === k && filter !== "completed");
+      const k = th.dataset.sort, isAct = Boolean(cur && cur.key === k && filter !== "completed"), ind = th.querySelector?.(".qsort-ind");
       th.style.color = isAct ? "#7dd3fc" : "var(--text-muted)";
-      const ind = th.querySelector?.(".qsort-ind");
       if (ind) ind.textContent = isAct ? (cur.dir === "desc" ? " ↓" : " ↑") : (filter !== "completed" ? " ↕" : "");
     });
   }
   window.syncQueueSortUI = syncQueueSortUI;
-
-  window.clearQueueSortState = function () {
-    if (window.state) window.state.queueSort = null;
-    syncQueueSortUI();
-  };
+  window.clearQueueSortState = () => { if (window.state) window.state.queueSort = null; syncQueueSortUI(); };
 
   window.sortRenderQueue = async function (sortKey, explicitDir = null) {
     if (!window.state || !SORT_LABELS[sortKey]) return [];
     const prev = window.state.queueSort;
     const dir = explicitDir || ((prev && prev.key === sortKey) ? (prev.dir === "asc" ? "desc" : "asc") : "asc");
     window.state.queueSort = { key: sortKey, dir };
-    const mult = dir === "desc" ? -1 : 1;
-
-    const units = _groupUnitsForSort(window.state.renderQueue || []);
+    const mult = dir === "desc" ? -1 : 1, units = _groupUnitsForSort(window.state.renderQueue || []);
     const renU = [], sortU = [], otherU = [];
     units.forEach((u, origIdx) => {
       if (u.some((x) => x.status === "rendering")) renU.push(u);
       else if (u.some((x) => x.status === "queued" || x.status === "failed")) sortU.push({ u, origIdx });
       else otherU.push(u);
     });
-
     sortU.sort((a, b) => {
       let cmp = 0;
-      if (sortKey === "scene") {
-        cmp = _cmpSceneOrder(a.u, b.u) * mult;
-      } else if (sortKey === "engine") {
+      if (sortKey === "scene") cmp = _cmpSceneOrder(a.u, b.u) * mult;
+      else if (sortKey === "engine") {
         const [eA0, eA1] = _unitEngPair(a.u), [eB0, eB1] = _unitEngPair(b.u);
         cmp = (eA0 - eB0) * mult || (eA1 - eB1) * mult || _cmpSceneOrder(a.u, b.u);
-      } else if (sortKey === "length") {
-        const dA = _unitLength(a.u), dB = _unitLength(b.u);
-        cmp = (dA - dB) * mult || _cmpSceneOrder(a.u, b.u);
-      }
+      } else if (sortKey === "model") cmp = _cmpModelOrder(a.u, b.u, mult);
+      else if (sortKey === "length") cmp = (_unitLength(a.u) - _unitLength(b.u)) * mult || _cmpSceneOrder(a.u, b.u);
       return cmp || (a.origIdx - b.origIdx);
     });
+    if (sortKey === "model") _enforceContinueDeps(sortU);
 
     const nextFlat = [...renU.flat(), ...sortU.map((x) => x.u).flat(), ...otherU.flat()];
     nextFlat.forEach((t, i) => { t.idx = i + 1; t.total = nextFlat.length; });
@@ -658,22 +656,16 @@ function initMultiEngineControls() {
     window.renderQueueUI?.();
     syncQueueSortUI();
 
-    const order = sortU
-      .map(({ u }) => String(u[0]?.output_filename || u[0]?.filename || u[0]?.id || u[0]?.scene_id || "").replace(/\.(mp4|jpg|jpeg|png|webp)$/i, ""))
-      .filter(Boolean);
+    const order = sortU.map(({ u }) => String(u[0]?.output_filename || u[0]?.filename || u[0]?.id || u[0]?.scene_id || "").replace(/\.(mp4|jpg|jpeg|png|webp)$/i, "")).filter(Boolean);
     const slug = window.state.currentSlug;
     if (slug && order.length > 0 && typeof fetch === "function") {
       try {
-        const res = await fetch("/api/queue/reorder", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ slug, order }),
-        });
+        const res = await fetch("/api/queue/reorder", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slug, order }) });
         const data = await res.json().catch(() => null);
         if (res?.ok && data?.queue) {
           if (typeof window.applyQueueApiResponse === "function") window.applyQueueApiResponse(data);
           else window.state.renderQueue = data.queue;
-          window.renderQueueUI?.();
-          syncQueueSortUI();
+          window.renderQueueUI?.(); syncQueueSortUI();
         }
       } catch (e) {}
     }

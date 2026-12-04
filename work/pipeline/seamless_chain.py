@@ -30,6 +30,11 @@ from .seam_normalize import (
     stitch_seamless_chunks,
     strip_overlap_with_pin,
 )
+from .seam_pipeline import (
+    ChunkNormPipeline,
+    chunk_paths as _chunk_paths,
+    gen_chunk_strip as _gen_chunk_strip,
+)
 from .takes import (
     after_scene_render,
     before_scene_render,
@@ -218,33 +223,6 @@ def build_subdivided_chunks(sc: dict, count_or_dur: float | int, by_duration: bo
     ]
 
 
-def _chunk_paths(ctx: Any, sid: str, out_name: str, cid: str) -> dict[str, Path]:
-    cdir = ctx.renders_dir / "chunks" / sid
-    return {
-        "dir": cdir,
-        "state": cdir / "chunk_state.json",
-        "raw": cdir / f".raw_{out_name}__{cid}.mp4",
-        "mp4": cdir / f"{out_name}__{cid}.mp4",
-        "tail": cdir / f"{out_name}__{cid}_tail.mp4",
-        "strip": cdir / f"{out_name}__{cid}_strip.jpg",
-    }
-
-
-def _gen_chunk_strip(ffmpeg: Path, mp4_path: Path, strip_path: Path) -> None:
-    if not mp4_path.is_file():
-        return
-    try:
-        dur = max(0.5, float(probe_video_duration(ffmpeg, mp4_path) or 2.0))
-        r = 5.0 / dur
-        strip_path.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            [str(ffmpeg), "-y", "-v", "error", "-i", str(mp4_path), "-vf", f"fps={r:.4f},scale=-1:120,tile=5x1", "-frames:v", "1", "-q:v", "3", str(strip_path)],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-    except Exception:
-        pass
-
-
 def _stem_for_scene(sc: dict) -> tuple[str, str]:
     mode = str(sc.get("mode") or "solo").lower()
     if mode in ("duet_method_a", "duet_a"):
@@ -301,6 +279,7 @@ def render_scene_chunks(
     raw_base_prompt = compile_modular_scene_prompt(sc, pass_num=None)
 
     before_scene_render(ctx, sc, out_name, out_mp4, state)
+    norm_pipe = ChunkNormPipeline(ctx.ffmpeg, cdir, seam_settings=seam_cfg)
     try:
         session = None if dummy_render else resolve_session_for_backend(lazy_session, "local")
 
@@ -319,8 +298,9 @@ def render_scene_chunks(
             use_cont = bool(not force_cut and prev_tail is not None and prev_tail.is_file())
             c_abs_s = max(0.0, sc_start + float(ch.get("start_offset", 0.0)) - (head_pad if is_first else 0.0))
             c_abs_e = sc_start + float(ch.get("end_offset", 5.0)) + (tail_pad if is_last else 0.0)
-            c_new_dur = max(0.5, c_abs_e - c_abs_s)
-            target_chunk_frames = max(2, int(round(c_new_dur * fps)))
+            c_start_f, c_end_f = int(round(c_abs_s * fps)), int(round(c_abs_e * fps))
+            target_chunk_frames = max(2, c_end_f - c_start_f)
+            c_new_dur = target_chunk_frames / max(1.0, fps)
 
             eff_ov = overlap_frames if use_cont else 0
             req_dur = c_new_dur + (eff_ov / fps)
@@ -328,7 +308,7 @@ def render_scene_chunks(
             if use_cont and v_frames <= eff_ov + 4:
                 v_frames = ctx.valid_video_frames(req_dur + 0.5, vrspec)
             gen_dur = v_frames / fps
-            audio_s = max(0.0, c_abs_s - (eff_ov / fps if use_cont else 0.0))
+            audio_s = max(0.0, (c_start_f - eff_ov) / max(1.0, fps))
 
             c_prompt_raw = str(ch.get("prompt") or "").strip() or raw_base_prompt
             c_prompt = resolve_marker_prompt(c_prompt_raw, audio_s, ctx.markers, fps=fps)
@@ -357,6 +337,7 @@ def render_scene_chunks(
             if can_reuse:
                 print(f"      [{sid} {cid} ({c_idx}/{len(chunks)})] UP-TO-DATE — skipping.", flush=True)
                 chunk_mp4s.append(cp["mp4"])
+                norm_pipe.enqueue(c_idx, cp["mp4"], is_cut=(c_idx in cut_indices))
                 prev_tail = cp["tail"] if cp["tail"].is_file() else None
                 continue
 
@@ -448,22 +429,27 @@ def render_scene_chunks(
             }
             cstate_file.write_text(json.dumps(cstate, indent=2), encoding="utf-8")
             chunk_mp4s.append(cp["mp4"])
+            norm_pipe.enqueue(c_idx, cp["mp4"], is_cut=(c_idx in cut_indices))
             write_engine_status(ctx, {"state": "rendering", "phase": "stitching" if is_last else "starting", "raw_phase": "Stitching chunks..." if is_last else f"{cid.upper()} complete", "status_text": "Stitching chunks..." if is_last else f"{cid.upper()} complete", "pct": 100.0 if is_last else 0.0, "step": None, "total_steps": None, "chunk_id": "", "chunk_index": None, "chunk_total": len(chunks), "reason": ""}, backend="local", task_stem=out_name)
             print(
                 f"[CHUNKS_UPDATED] {json.dumps({'slug': ctx.project_dir.name, 'scene_id': sid, 'chunk_id': cid, 'state': 'rendered', 'chunk_index': c_idx, 'chunk_total': len(chunks)})}",
                 flush=True,
             )
 
-        # Stitch normalized seamless active clip
+        # Stitch normalized seamless active clip (prior chunks already normalized during GPU render)
         full_audio = t_parent.get("audio_guide")
+        pre_norm_clips = norm_pipe.finish()
         if not stitch_seamless_chunks(
             ctx.ffmpeg, chunk_mp4s, out_mp4, seam_settings=seam_cfg, fps=fps,
-            audio_path=Path(full_audio) if full_audio else None, log_prefix="      ", cut_indices=cut_indices,
+            audio_path=Path(full_audio) if full_audio else None, log_prefix="      ",
+            cut_indices=cut_indices, pre_normalized_clips=pre_norm_clips,
         ):
             raise RuntimeError(f"Failed stitching {len(chunk_mp4s)} seamless chunks into {out_mp4.name}")
     except BaseException:
         restore_previous_active_take_if_missing(ctx, sid, out_name, out_mp4)
         raise
+    finally:
+        norm_pipe.close(cleanup_files=True)
 
     # Enforce optional monochrome or CRT selective-color discipline before caching tail
     apply_scene_color_discipline(ctx.ffmpeg, out_mp4, sc.get("filters"), fps=fps)
@@ -508,7 +494,7 @@ def restitch_scene_chunks(ctx: Any, sid: str) -> dict[str, Any]:
     sc_start = float(sc["start"])
     sc_end = float(sc["end"])
     h_pad, t_pad = ctx.get_scene_render_padding(sc)
-    r_s = max(0.0, sc_start - h_pad)
+    r_s = round(max(0.0, sc_start - h_pad) * fps) / max(1.0, fps)
     dur = max(0.5, (sc_end + t_pad) - r_s)
     v_f = ctx.valid_video_frames(dur, vrspec)
     wav = ctx.resolve_scene_stereo_audio(sc["id"], stem_a, stem_b, r_s, v_f / fps, v_f) if stem_b else ctx.resolve_scene_audio(sc["id"], stem_a, r_s, v_f / fps, v_f)
@@ -519,6 +505,9 @@ def restitch_scene_chunks(ctx: Any, sid: str) -> dict[str, Any]:
 
     ov = resolve_overlap_frames(vrspec, seam_cfg)
     apply_scene_color_discipline(ctx.ffmpeg, out_mp4, sc.get("filters"), fps=fps)
+    act_clip, _ = resolve_manifest_active_take_clip(ctx.project_dir, sc["id"], ctx.renders_dir)
+    if act_clip is not None and out_mp4.is_file() and act_clip.resolve() != out_mp4.resolve():
+        import shutil; shutil.copy2(str(out_mp4), str(act_clip))
     extract_lossless_tail(ctx.ffmpeg, out_mp4, ov, ctx.renders_dir / "tails" / f"{out_name}_ov{ov}_tail.mp4")
     if ctx.trimmed_dir.is_dir():
         for t in ctx.trimmed_dir.glob(f"*_{sc['id']}_*.mp4"):
@@ -585,7 +574,7 @@ def prepare_inter_scene_task_args(
         return None, ov, frames, default_wav, {"upstream_sc": up_sc, "upstream_clip": up_clip, "upstream_tail": None, "overlap": ov}
     fps = float(ctx.model_fps(vrspec))
     ov_sec = ov / fps
-    req_s = max(0.0, target_render_start - ov_sec)
+    req_s = max(0.0, (int(round(target_render_start * fps)) - ov) / max(1.0, fps))
     h_pad, t_pad = ctx.get_scene_render_padding(sc) if hasattr(ctx, "get_scene_render_padding") else (0.0, 0.0)
     raw_dur = max(0.5, (float(sc.get("end", 0)) + t_pad) - max(0.0, float(sc.get("start", 0)) - h_pad))
     eff_frames = ctx.valid_video_frames(raw_dur + ov_sec, vrspec)

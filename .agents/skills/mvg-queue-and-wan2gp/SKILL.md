@@ -14,7 +14,15 @@ Use this skill whenever submitting anchors or scenes to render, modifying queued
 > [!IMPORTANT]
 > **Never** launch live GPU renders directly via CLI `python work/run_overnight_v3.py ...` inside `run_command`, **never** edit `v3_queue.json` directly while Studio is running, and **never** set `schedule` timers or polling loops to wait for renders. Direct CLI runs block chat turns, bypass `v3_queue.json`, and hide regenerated anchors from the Studio **Queue** list.
 
-1. **Always Use the Live Studio UI HTTP API (`http://127.0.0.1:7860`, `BypassSandbox: true`, `<1s` return)**:
+1. **Always Use the Live Studio UI HTTP API (`http://127.0.0.1:7860`, `BypassSandbox: true`, `<1s` return)** via `.agents/skills/mvg-queue-and-wan2gp/scripts/studio_api.py` (prefer this repo script over `python -c` or `Invoke-RestMethod` so prefix-based permission grants match without prompting):
+   ```bash
+   python .agents/skills/mvg-queue-and-wan2gp/scripts/studio_api.py status
+   python .agents/skills/mvg-queue-and-wan2gp/scripts/studio_api.py queue <slug> --queued-only
+   python .agents/skills/mvg-queue-and-wan2gp/scripts/studio_api.py put-project <slug> [file.json]
+   python .agents/skills/mvg-queue-and-wan2gp/scripts/studio_api.py start <slug> [args...]
+   python .agents/skills/mvg-queue-and-wan2gp/scripts/studio_api.py reorder <slug> <id> <target_id> before
+   python .agents/skills/mvg-queue-and-wan2gp/scripts/studio_api.py activate-take <slug> <scene_id> <take_id>
+   ```
    - **Check status / queue (read-only)**:
      - `GET /api/render/status`
      - `GET /api/project/<slug>/queue` (returns `queue` and `done_queue`)
@@ -90,3 +98,19 @@ When diagnosing glitchy, mismatched, or seaming takes without touching the live 
    - Compare Pass 1 vs. Pass 2 frames at identical timestamps across horizontal `x`-buckets; a ramp across `~10%` of frame width (`~180px` at `1920px`) left of `split_x` is characteristic of LTX-2 `MVGA`'s `_apply_ltx2_mask_blend` (`LTX2_INPAINTING_LAPLACIAN_MASK_LOW_RES_DILATION = 6` at `long_side = 64`), combined with `#66FF00` erasure of masked guide frames after Frame 0.
 3. **CPU-Only `wgp.validate_task` Probing (`BypassSandbox: true`, zero GPU inference)**:
    To test candidate `video_prompt_type` / `masking_strength` / `denoising_strength` combinations before editing `model_profiles.json`, run Wan2GP's Python (`BypassSandbox: true`) against `wgp.validate_task` and verify installed LoRA weights in Wan2GP's `loras/` directory (e.g., whether an `in-outpainting` or `union-control` IC-LoRA actually exists on disk).
+
+---
+
+## 6. Batch Auto-Critique Wake Loop (VS Code Session)
+
+1. **Arm the session once** (`BypassSandbox: true`; re-run after any VS Code restart if Studio reports `Needs Re-arm`):
+   ```bash
+   python .agents/skills/mvg-queue-and-wan2gp/scripts/studio_api.py arm-wake <slug>
+   ```
+   The user enables/disables waking directly from the Studio UI **🤖 Auto-Critique Wake** toggle (and adjusts per-project retry caps `project.auto_critique.max_scene_retries` / `max_anchor_retries`, defaulting to `2` scenes / `3` anchors, under **Project Settings**).
+2. **Never poll on a timer** — end your turn and wait for Studio's `MVG_BATCH_QA_WAKE` message after a local batch + Tier 1 VLM drain completes.
+3. **When woken by `MVG_BATCH_QA_WAKE`**:
+   - Inspect every newly finished local `take_id` via `read_file` on its dense timestamped strip (`strip_path` in `work/critique/_review_strips/`) and directly on `clip_path` `.mp4` whenever motion, lip-sync, continuity, or prompt fidelity is uncertain.
+   - **Auto-promote passing takes**: run `studio_api.py activate-take <slug> <scene_id> <take_id>` (previous takes remain preserved in `work/renders/takes/` for rollback).
+   - **Strict Local-Only Rule**: skip any scene resolved to `fal`/`minimax`, skip any `external` or cloud-backend anchor, and never auto-regenerate a local anchor shared by a cloud scene.
+   - **Bounded Retries**: respect `retries_used < retry_limit`, vary `seed`/prompt (so Vault hash hits never silently no-op), run local anchor fixes (`--anchors-only <AID>`) before dependent scenes when anchor issues occur, submit via `put-project` + `start <slug>` (local only), call `studio_api.py mark-reviewed`, and end your turn cleanly.

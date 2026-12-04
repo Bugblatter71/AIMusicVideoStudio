@@ -567,7 +567,7 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
         _make_dummy_mp4(ffmpeg_bin, mp4_1, duration_s=1.5, color="purple")
         after_scene_render(
             ctx, {**ctx.scenes[0], "seed": 2222}, None, s01_stem, mp4_1,
-            hashes[s01_stem][0], {"prompt": ctx.scenes[0]["prompt"], "seed": 2222}, 1.2, state_hashes,
+            "hash_take_2", {"prompt": ctx.scenes[0]["prompt"], "seed": 2222}, 1.2, state_hashes,
         )
 
         page = env["page"]
@@ -577,24 +577,24 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
         page.locator('.insp-tab-btn[data-insp-tab="takes"]').click()
         page.wait_for_function("() => document.querySelectorAll('#sceneTakesList .take-list-row').length === 2", timeout=15000)
 
-        # Verify Take 1 stayed active ("★ ACTIVE") after Take 2 rendered; click Preview -> Restore Take 2, then Restore Take 1
+        # Verify Take 2 is immediately active ("★ ACTIVE") after rendering; click Preview -> Restore Take 1, then Restore Take 2
         rows = page.locator("#sceneTakesList .take-list-row")
-        self.assertIn("ACTIVE", rows.nth(1).inner_text())
-        self.assertIn("Use", rows.nth(0).inner_text())
-        rows.nth(0).locator(".btn-take-preview").click()
-        page.locator("#btnRestoreTake").wait_for(state="visible", timeout=5000)
-        page.locator("#btnRestoreTake").click()
-        page.wait_for_function("() => document.getElementById('sceneSeed').value === '2222'", timeout=8000)
-        page.wait_for_function("() => (document.querySelectorAll('#sceneTakesList .take-list-row')[0]?.innerText || '').includes('ACTIVE')", timeout=8000)
-
+        self.assertIn("ACTIVE", rows.nth(0).inner_text())
+        self.assertIn("Use", rows.nth(1).inner_text())
         rows.nth(1).locator(".btn-take-preview").click()
         page.locator("#btnRestoreTake").wait_for(state="visible", timeout=5000)
         page.locator("#btnRestoreTake").click()
         page.wait_for_function("() => document.getElementById('sceneSeed').value === '1001'", timeout=8000)
+        page.wait_for_function("() => (document.querySelectorAll('#sceneTakesList .take-list-row')[1]?.innerText || '').includes('ACTIVE')", timeout=8000)
 
-        # Delete inactive Take 2 via delete button + confirm
+        rows.nth(0).locator(".btn-take-preview").click()
+        page.locator("#btnRestoreTake").wait_for(state="visible", timeout=5000)
+        page.locator("#btnRestoreTake").click()
+        page.wait_for_function("() => document.getElementById('sceneSeed').value === '2222'", timeout=8000)
+
+        # Delete inactive Take 1 via delete button + confirm
         env["dialog_answers"].append(True)
-        page.locator("#sceneTakesList .take-list-row").first.locator("button:has-text('🗑️')").click()
+        page.locator("#sceneTakesList .take-list-row").nth(1).locator("button:has-text('🗑️')").click()
         page.wait_for_function("() => document.querySelectorAll('#sceneTakesList .take-list-row').length === 1", timeout=8000)
 
         # Checkpoints modal: Create checkpoint -> Edit prompt -> Save -> Rollback checkpoint
@@ -1118,6 +1118,8 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
             ("#btnSortLength", ["S01", "S03", "S02"]),
             ("#btnSortEngine", ["S02", "S03", "S01"]),
             ('#queueTableHead th[data-sort="engine"]', ["S01", "S03", "S02"]),
+            ("#btnSortModel", ["S02", "S03", "S01"]),
+            ('#queueTableHead th[data-sort="model"]', ["S01", "S03", "S02"]),
             ("#btnSortScene", ["S01", "S02", "S03"]),
         ]:
             with page.expect_response("**/api/queue/reorder") as r_info:
@@ -2047,7 +2049,7 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
               const r = el.getBoundingClientRect();
               return { tab: el.dataset.inspTab, x: r.left, r: r.right, y: r.top, b: r.bottom, w: r.width, h: r.height };
             })""")
-            self.assertEqual([t["tab"] for t in tab_rects], ["render", "prompt", "chunks", "takes"])
+            self.assertEqual([t["tab"] for t in tab_rects], ["render", "prompt", "chunks", "takes", "critique"])
             for t in tab_rects:
                 self.assertGreater(t["w"], 50, f"Tab too narrow in {vp}: {t}")
                 self.assertGreater(t["h"], 20, f"Tab too short in {vp}: {t}")
@@ -2067,6 +2069,7 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
             "prompt": "#scenePrompt",
             "chunks": "#btnSubdivideChunks",
             "takes": "#sceneClipPreviewPane",
+            "critique": "#critiquePanelHost",
         }
         for tab_id, vis_sel in expected_els.items():
             page.locator(f'.insp-tab-btn[data-insp-tab="{tab_id}"]').click()
@@ -2105,7 +2108,7 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
 
         page.locator("#btnToggleSceneLock").click()
         page.wait_for_function("() => Boolean(window.state.projectData.scenes[0]?.locked)", timeout=5000)
-        for tab_id in ("render", "prompt", "takes", "chunks"):
+        for tab_id in ("render", "prompt", "takes", "chunks", "critique"):
             btn = page.locator(f'.insp-tab-btn[data-insp-tab="{tab_id}"]')
             self.assertFalse(btn.is_disabled(), f"Tab button {tab_id} must stay clickable when scene is locked")
             btn.click()
@@ -2188,6 +2191,208 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
             return (d[0] - d[1] > 40) && (d[2] - d[1] > 40);
         }""", timeout=12000)
         self.assertEqual(env["page_errors"], [])
+
+    def test_25_critique_tab_flag_sheet_and_done_badge(self):
+        """Critique tab computes Tier 0 checks, loads flag contact sheet, and shows badge in Done queue."""
+        env = self._start_studio_session()
+        page = env["page"]
+        ffmpeg_bin = resolve_ffmpeg_path(WORKSPACE_ROOT, "", None)
+
+        # Configure S01 as monochrome while providing a bright crimson clip to trigger high:color_leak + sheet
+        cfg = json.loads(env["cfg_path"].read_text(encoding="utf-8"))
+        cfg["scenes"][0]["filters"] = {"monochrome": True}
+        env["cfg_path"].write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        clip_path = env["proj_dir"] / "work" / "renders" / "S01_male_solo_832x480.mp4"
+        _make_dummy_mp4(ffmpeg_bin, clip_path, duration_s=3.0, color="crimson")
+        server.record_done_items(
+            server,
+            env["proj_dir"],
+            [{
+                "output_filename": "S01_male_solo_832x480",
+                "filename": "S01_male_solo_832x480.mp4",
+                "scene_id": "S01",
+                "completed_at": time.time(),
+                "status": "completed",
+            }],
+            only_completed=True,
+        )
+
+        page.reload(wait_until="domcontentloaded")
+        page.wait_for_function("() => window.state?.projectData?.scenes?.length >= 2", timeout=15000)
+
+        # Select S01 -> open Critique inspector subtab (auto-computes uncached Tier 0) -> re-run CPU
+        self._click_scene_on_canvas(page, time_s=1.0, expected_id="S01")
+        page.locator('.insp-tab-btn[data-insp-tab="critique"]').click()
+        page.wait_for_function(
+            "() => (document.getElementById('critiqueReportPre')?.textContent || '').includes('color_leak')",
+            timeout=15000,
+        )
+        page.locator("#btnCritiqueRunCpu").click()
+        page.wait_for_function(
+            "() => (document.getElementById('critiqueReportPre')?.textContent || '').includes('color_leak')",
+            timeout=15000,
+        )
+        self.assertIn("🚩", page.locator("#inspTabBadgeCritique").inner_text())
+        page.wait_for_function(
+            "() => { const img = document.getElementById('critiqueFlagSheetImg'); return img && img.complete && img.naturalWidth > 0; }",
+            timeout=10000,
+        )
+
+        # Reload browser while S01.json is already cached on disk (tests summary pre-warm + full detail hydrate)
+        page.reload(wait_until="domcontentloaded")
+        page.wait_for_function("() => window.state?.projectData?.scenes?.length >= 2", timeout=15000)
+        self._click_scene_on_canvas(page, time_s=1.0, expected_id="S01")
+        page.wait_for_function(
+            "() => (document.getElementById('critiqueReportPre')?.textContent || '').includes('color_leak')",
+            timeout=15000,
+        )
+        prov_txt = page.locator("#critiqueProvenanceBar").inner_text()
+        self.assertIn("CPU verified on latest render", prov_txt)
+        self.assertIn("S01_male_solo_832x480", prov_txt)
+        self.assertIn("VLM", prov_txt)
+
+        # Open Render Queue -> Done tab and verify live Critique badge renders alongside Done status
+        page.locator('.tab-btn[data-tab="console"]').click()
+        page.locator("#btnFilterDone").click()
+        page.wait_for_function(
+            "() => (document.querySelector('#queueTableBody .critique-q-pill')?.textContent || '').includes('🚩')",
+            timeout=8000,
+        )
+        self.assertEqual(env["page_errors"], [])
+
+    def test_26_scenes_tab_critique_triage_and_queue_vlm_rows(self):
+        """Scenes tab exposes Needs Attention/Checked triage + issue banner, and Queue renders VLM rows separately from diffusion."""
+        from pipeline import critique, critique_vlm
+        env = self._start_studio_session()
+        page = env["page"]
+        ffmpeg_bin = resolve_ffmpeg_path(WORKSPACE_ROOT, "", None)
+
+        cfg = json.loads(env["cfg_path"].read_text(encoding="utf-8"))
+        cfg["scenes"][0]["filters"] = {"monochrome": True}
+        env["cfg_path"].write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        ctx = ProjectContext(env["cfg_path"])
+        s2_stem = critique.resolve_scene_clip(ctx, ctx.scenes[1])[2]
+        _make_dummy_mp4(ffmpeg_bin, env["proj_dir"] / "work" / "renders" / "S01_male_solo_832x480.mp4", duration_s=2.0, color="crimson")
+        _make_dummy_mp4(ffmpeg_bin, env["proj_dir"] / "work" / "renders" / f"{s2_stem}.mp4", duration_s=2.0, color="navy")
+
+        critique.critique_scene(ctx, "S01", force=True, sheet=True)
+        _, ak2, _ = critique.resolve_scene_clip(ctx, ctx.scenes[1])
+        critique.save_scene_critique(ctx, "S02", {
+            "version": critique.CRITIQUE_VERSION, "scene_id": "S02", "take_key": ak2, "clip": f"{s2_stem}.mp4",
+            "created_at": time.time(), "tier0": {"issues": [], "metrics": {"frames": 50}}, "sheet": "",
+            "tier1_pending": False, "tier1": {"model": "Qwen3-VL-4B-Instruct", "checked_at": time.time(), "take_key": ak2, "checks": [{"q": "Is the framing sharp?", "expect": "yes", "answer": "yes", "passed": True}]},
+        })
+
+        with mock.patch.object(critique_vlm, "find_wgp_python", return_value=Path(sys.executable)), \
+             mock.patch.object(critique_vlm, "find_wgp_root", return_value=env["proj_dir"]):
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_function("() => window.state?.projectData?.scenes?.length >= 2", timeout=15000)
+
+            # 1. Render Queue shows S01 VLM pending row without disturbing diffusion ▶ Run or engine dropdowns
+            page.locator('.tab-btn[data-tab="console"]').click()
+            page.wait_for_function(
+                "() => (document.getElementById('queueTableBody')?.textContent || '').includes('S01 Critique (VLM')",
+                timeout=10000,
+            )
+            self.assertEqual(page.locator("#btnRenderAll").inner_text().strip(), "▶ Run")
+            vlm_row = page.locator('#queueTableBody tr[data-unit-sid="VLM:S01"]')
+            self.assertEqual(vlm_row.count(), 1)
+            self.assertEqual(vlm_row.locator(".queue-engine-select").count(), 0)
+            vlm_row.locator(".btn-vlm-skip").click()
+            page.wait_for_function(
+                "() => document.querySelectorAll('#queueTableBody tr[data-unit-sid=\"VLM:S01\"]').length === 0",
+                timeout=8000,
+            )
+
+            # 2. Scenes tab shows Needs Attention / Checked filters, card status pills, and issue chips
+            page.locator('.tab-btn[data-tab="scenes"]').click()
+            page.wait_for_function(
+                "() => (document.getElementById('tab-scenes')?.textContent || '').includes('Needs Attention (1)')",
+                timeout=10000,
+            )
+            self.assertIn("Needs Attention (1)", page.locator('#tab-scenes .scenes-filter-pill[data-filter-key="critique_attention"]').inner_text())
+            self.assertIn("Checked (1)", page.locator('#tab-scenes .scenes-filter-pill[data-filter-key="critique_ok"]').inner_text())
+            self.assertEqual(page.locator('#tab-scenes .scene-card[data-scene-idx="0"] .critique-st-pill.is-bad').count(), 1)
+            self.assertEqual(page.locator('#tab-scenes .scene-card[data-scene-idx="1"] .critique-st-pill.is-ok').count(), 1)
+            self.assertIn("color_leak", page.locator('#tab-scenes .scene-card[data-scene-idx="0"] .critique-scene-issues').inner_text())
+
+            # Filter by Needs Attention -> only S01 stays visible, click pill -> jumps straight to Critique subtab
+            page.locator('#tab-scenes .scenes-filter-pill[data-filter-key="critique_attention"]').click()
+            page.wait_for_function("() => document.querySelectorAll('#tab-scenes .scene-card').length === 1", timeout=5000)
+            page.locator('#tab-scenes .scene-card[data-scene-idx="0"] .critique-st-pill').click()
+            page.wait_for_function(
+                "() => !document.getElementById('appMain')?.classList.contains('layout-scenes-wide') && (document.getElementById('critiqueReportPre')?.textContent || '').includes('color_leak')",
+                timeout=10000,
+            )
+        self.assertEqual(env["page_errors"], [])
+
+    def test_27_agent_wake_toggle_retry_settings_and_409_reload(self):
+        """Verifies Studio UI Auto-Critique Wake toggle + SSE pill, configurable retry caps, and 409 stale-save reload."""
+        import os
+        from pipeline import fal_catalog
+        from ui import server_agent_wake
+
+        with tempfile.TemporaryDirectory() as iso_td:
+            local_cfg = Path(iso_td) / "local_config.json"
+            with mock.patch.object(fal_catalog, "_find_local_config_path", return_value=local_cfg), \
+                 mock.patch.object(fal_catalog, "_candidate_secret_config_paths", return_value=[]), \
+                 mock.patch.object(fal_catalog, "find_local_config", side_effect=lambda *_: json.loads(local_cfg.read_text(encoding="utf-8")) if local_cfg.is_file() else {}):
+                env = self._start_studio_session()
+                page = env["page"]
+
+                # 1. Console tab Wake toggle & live SSE updates
+                page.locator('.tab-btn[data-tab="console"]').click()
+                page.locator("#chkAgentWakeEnabled").wait_for(state="visible", timeout=5000)
+                self.assertEqual(page.locator("#agentWakeStatusPill").inner_text().strip(), "Paused")
+                page.locator("#chkAgentWakeEnabled").check()
+                page.wait_for_function("() => (document.getElementById('agentWakeStatusPill')?.textContent || '').trim() === 'Unlinked'", timeout=5000)
+
+                server_agent_wake.save_wake_arm(
+                    server, conversation_id="conv-e2e-99887766", ls_address="127.0.0.1:41111",
+                    csrf_token="tok-e2e", proj_dir=env["proj_dir"], slug="e2e_proj",
+                )
+                page.wait_for_function("() => (document.getElementById('agentWakeStatusPill')?.textContent || '').includes('Armed')", timeout=5000)
+                page.locator("#chkAgentWakeEnabled").uncheck()
+                page.wait_for_function("() => (document.getElementById('agentWakeStatusPill')?.textContent || '').trim() === 'Paused'", timeout=5000)
+
+                # 2. Settings tab configurable retry limits persist across save + reload
+                page.locator('.tab-btn[data-tab="settings"]').click()
+                page.locator("#cfgMaxSceneRetries").wait_for(state="visible", timeout=5000)
+                self.assertEqual(page.locator("#cfgMaxSceneRetries").input_value(), "2")
+                self.assertEqual(page.locator("#cfgMaxAnchorRetries").input_value(), "3")
+                page.locator("#cfgMaxSceneRetries").fill("4")
+                page.locator("#cfgMaxSceneRetries").dispatch_event("input")
+                page.locator("#cfgMaxAnchorRetries").fill("5")
+                page.locator("#cfgMaxAnchorRetries").dispatch_event("input")
+                page.locator("#btnSaveProject").click()
+                page.wait_for_function("() => !window.state.isDirty", timeout=8000)
+
+                page.reload(wait_until="domcontentloaded")
+                page.wait_for_function("() => window.state?.projectData?.scenes?.length >= 2", timeout=15000)
+                page.locator('.tab-btn[data-tab="settings"]').click()
+                page.locator("#cfgMaxSceneRetries").wait_for(state="visible", timeout=5000)
+                self.assertEqual(page.locator("#cfgMaxSceneRetries").input_value(), "4")
+                self.assertEqual(page.locator("#cfgMaxAnchorRetries").input_value(), "5")
+                saved_doc = json.loads(env["cfg_path"].read_text(encoding="utf-8"))
+                self.assertEqual(saved_doc["project"]["auto_critique"], {"max_scene_retries": 4, "max_anchor_retries": 5})
+
+                # 3. 409 Conflict guard on stale mtime triggers clean server reload when confirmed
+                ext_doc = json.loads(env["cfg_path"].read_text(encoding="utf-8"))
+                ext_doc["project"]["name"] = "Updated Externally"
+                env["cfg_path"].write_text(json.dumps(ext_doc, indent=2), encoding="utf-8")
+                future_mt = time.time() + 10.0
+                os.utime(env["cfg_path"], (future_mt, future_mt))
+
+                page.locator("#cfgProjectName").fill("Stale Browser Edit")
+                page.locator("#cfgProjectName").dispatch_event("input")
+                env["dialog_answers"].append(True)
+                page.locator("#btnSaveProject").click()
+                page.wait_for_function(
+                    "() => document.getElementById('cfgProjectName')?.value === 'Updated Externally'",
+                    timeout=10000,
+                )
+                self.assertTrue(any("changed on disk" in m for _, m in env["seen_dialogs"]))
+                self.assertEqual(env["page_errors"], [])
 
 
 if __name__ == "__main__":

@@ -557,6 +557,7 @@ def stitch_seamless_chunks(
     audio_path: Path | None = None,
     log_prefix: str = "    ",
     cut_indices: set[int] | None = None,
+    pre_normalized_clips: list[Path] | None = None,
 ) -> bool:
     """Sequentially normalizes and stitches ordered raw chunks into `out_mp4`."""
     valid = [Path(c) for c in chunk_clips if Path(c).is_file() and Path(c).stat().st_size > 1000]
@@ -569,7 +570,9 @@ def stitch_seamless_chunks(
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        if len(valid) == 1:
+        if pre_normalized_clips is not None and len(pre_normalized_clips) == len(valid):
+            norm_clips = [Path(p) for p in pre_normalized_clips]
+        elif len(valid) == 1:
             norm_clips = [valid[0]]
         else:
             baseline_e = measure_laplacian_texture_energy(ffmpeg, valid[0]) if cfg["texture_clamp"] else 0.0
@@ -602,25 +605,25 @@ def stitch_seamless_chunks(
 
         has_ext_audio = bool(audio_path and Path(audio_path).is_file() and Path(audio_path).stat().st_size > 100)
         if blend_f > 0 and len(norm_clips) > 1:
-            # Chain short crossfades cleanly when requested (all -i inputs must precede -filter_complex)
+            # Pad blend_f frames before each xfade so downstream chunks keep exact timeline timestamps (zero cumulative drift)
             cmd = [str(ffmpeg), "-y", "-v", "error"]
             for p in norm_clips:
                 cmd.extend(["-i", str(p)])
             if has_ext_audio:
                 cmd.extend(["-i", str(audio_path)])
-            durs = [float(probe_video_duration(ffmpeg, p) or 2.0) for p in norm_clips]
-            fade_dur = min(0.25, blend_f / max(1.0, float(fps)))
+            fps_f = max(1.0, float(fps))
+            durs = [((int(nf) / fps_f) if (nf := probe_video_frames(ffmpeg, p)) else float(probe_video_duration(ffmpeg, p) or 2.0)) for p in norm_clips]
+            fade_dur = min(0.25, blend_f / fps_f)
             fc_parts: list[str] = []
             prev_lbl = "[0:v]"
             acc_dur = durs[0]
             for i in range(1, len(norm_clips)):
-                off = max(0.0, acc_dur - fade_dur)
-                is_end = i == len(norm_clips) - 1
-                pad_tail = f",tpad=stop_mode=clone:stop={blend_f * (len(norm_clips) - 1)}" if is_end else ""
-                out_lbl = "[vout]" if is_end else f"[vx{i}]"
-                fc_parts.append(f"{prev_lbl}[{i}:v]xfade=transition=fade:duration={fade_dur:.4f}:offset={off:.4f}{pad_tail}{out_lbl}")
+                pad_lbl = f"[vp{i}]"
+                fc_parts.append(f"{prev_lbl}tpad=stop_mode=clone:stop={blend_f}{pad_lbl}")
+                out_lbl = "[vout]" if (i == len(norm_clips) - 1) else f"[vx{i}]"
+                fc_parts.append(f"{pad_lbl}[{i}:v]xfade=transition=fade:duration={fade_dur:.4f}:offset={acc_dur:.4f}{out_lbl}")
                 prev_lbl = out_lbl
-                acc_dur = off + durs[i]
+                acc_dur += durs[i]
             cmd.extend(["-filter_complex", ";".join(fc_parts), "-map", "[vout]"])
             if has_ext_audio:
                 cmd.extend(["-map", f"{len(norm_clips)}:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"])

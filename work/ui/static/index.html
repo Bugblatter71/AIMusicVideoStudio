@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Music Video Generation Studio</title>
   <link rel="stylesheet" href="css/studio.css?v=49">
-  <link rel="stylesheet" href="css/scenes_tab.css?v=54">
+  <link rel="stylesheet" href="css/scenes_tab.css?v=55">
   <link rel="stylesheet" href="css/layout_responsive.css?v=2">
   <link rel="stylesheet" href="css/char_mask_editor.css?v=1">
   <link rel="stylesheet" href="css/help_studio.css?v=2">
   <link rel="stylesheet" href="css/seamless_chain.css?v=3">
-  <link rel="stylesheet" href="css/inspector_tabs.css?v=1">
+  <link rel="stylesheet" href="css/inspector_tabs.css?v=2">
 </head>
 <body>
 
@@ -649,6 +649,7 @@
                       <span style="font-size: 10px; font-weight: 600; color: var(--text-muted); margin-right: 2px;">SORT:</span>
                       <button type="button" class="btn btn-queue-sort" data-sort="scene" id="btnSortScene" title="Sort queued list by scene order within the video (click again to reverse)" style="padding: 2px 7px; font-size: 11px;">🎬 Scene Order</button>
                       <button type="button" class="btn btn-queue-sort" data-sort="engine" id="btnSortEngine" title="Sort queued list by execution engine (Local / fal.ai / MiniMax)" style="padding: 2px 7px; font-size: 11px;">⚙️ Engine</button>
+                      <button type="button" class="btn btn-queue-sort" data-sort="model" id="btnSortModel" title="Sort queued list by render model to minimize model reloads (click again to reverse batch order)" style="padding: 2px 7px; font-size: 11px;">🧩 Model</button>
                       <button type="button" class="btn btn-queue-sort" data-sort="length" id="btnSortLength" title="Sort queued list by clip length" style="padding: 2px 7px; font-size: 11px;">⏱ Length</button>
                     </div>
                   </div>
@@ -809,10 +810,7 @@
     </div>
   </div>
 
-  <!-- Hidden Audio Player for Waveform Playback -->
   <audio id="audioElement" preload="metadata"></audio>
-
-  <!-- Application Scripts (Modularized) -->
   <script src="js/state_and_utils.js?v=52"></script>
   <script src="js/scene_jump_bar.js?v=2"></script>
   <script src="js/timeline_and_playback.js?v=48"></script>
@@ -828,9 +826,9 @@
   <script src="js/anchor_take_lightbox.js?v=2"></script>
   <script src="js/anchor_and_char_takes.js?v=10"></script>
   <script src="js/queue_engines.js?v=7"></script>
-  <script src="js/queue_and_console.js?v=50"></script>
+  <script src="js/queue_and_console.js?v=52"></script>
   <script src="js/master_and_export.js?v=49"></script>
-  <script src="js/scenes_tab.js?v=53"></script>
+  <script src="js/scenes_tab.js?v=54"></script>
   <script src="js/fal_settings.js?v=2"></script>
   <script src="js/duet_repair.js?v=4"></script>
   <script src="js/video_roi_overlay.js?v=1"></script>
@@ -838,7 +836,9 @@
   <script src="js/scene_duplicate.js?v=2"></script>
   <script src="js/seamless_chain.js?v=8"></script>
   <script src="js/seamless_chain_live.js?v=1"></script>
-  <script src="js/inspector_tabs.js?v=2"></script>
+  <script src="js/inspector_tabs.js?v=3"></script>
+  <script src="js/critique_ui.js?v=8"></script>
+  <script src="js/agent_wake_ui.js?v=1"></script>
   <script src="js/split_resizer.js?v=1"></script>
   <script src="js/help_content_workflow.js?v=2"></script>
   <script src="js/help_content_subwindows.js?v=2"></script>

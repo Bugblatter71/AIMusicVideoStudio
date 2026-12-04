@@ -124,3 +124,6 @@ MusicVideoGeneration/
    - **Never run Playwright / browser E2E tests inside the sandbox** (`tests/test_ui_e2e_playwright.py`, `tests/ui_render_queue.spec.js`): Chromium subprocesses and localhost HTTP server binding hang inside the Windows sandbox until canceled.
    - Always run Playwright E2E commands directly **outside the sandbox** (`BypassSandbox: true`) on the first attempt — do NOT attempt them sandboxed first.
    - Keep `verify_repo_health.py`, `symbol_index.py`, and non-browser offline unit/regression suites inside the sandbox; run only targeted suites during rapid iteration and the full offline sweep once for final verification.
+
+5. **Prefix-Matchable Repo Script Execution (Avoid Re-Prompting)**:
+   - Always invoke `.py` scripts by repo path (`python .agents/skills/.../scripts/*.py`, `python work/...`, `python -m unittest tests/...`) rather than inline `python -c "..."` or `Invoke-RestMethod` one-liners, especially when `BypassSandbox: true` is needed (use `.agents/skills/mvg-queue-and-wan2gp/scripts/studio_api.py` for live `127.0.0.1:7860` Studio API calls). Inline `-c` strings defeat Antigravity's prefix-based permission allowlists and force an approval prompt on every call.

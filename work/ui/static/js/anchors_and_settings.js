@@ -587,6 +587,7 @@ function updateProjectSettingsUI() {
   }
   window.syncProjectBackendSelectors?.();
   window.refreshFalStatus?.();
+  window.populateAutoCritiqueSettings?.();
 }
 
 function renderResolutionCards(activeRes) {
@@ -770,6 +771,7 @@ async function saveProjectData(showNotice = true) {
   if (!state.currentSlug || !state.projectData) return false;
   // Sync form values into state safely
   settingsFieldIds.forEach(syncSettingsFormToState);
+  window.syncAutoCritiqueSettingsToState?.();
   if (state.charactersData && Object.keys(state.charactersData).length > 0) {
     state.projectData.characters = state.charactersData;
   }
@@ -779,16 +781,28 @@ async function saveProjectData(showNotice = true) {
     : (state.projectData.scenes || []).filter((s) => s && s._freshSceneTakes && s.id).map((s) => String(s.id).trim());
   const payloadJson = JSON.stringify(state.projectData, (k, v) => (k === "_freshSceneTakes" || k === "_dupPending" || k === "_lockPending" || k === "_customSourceMode" ? undefined : v));
   const putUrl = `/api/project/${state.currentSlug}${purgeIds.length ? `?purge_scenes=${encodeURIComponent(purgeIds.join(","))}` : ""}`;
+  const putHeaders = { "Content-Type": "application/json" };
+  if (state.projectConfigMtime != null) putHeaders["X-Expected-Mtime"] = String(state.projectConfigMtime);
 
   state._savingProject = true;
   try {
     const res = await fetch(putUrl, {
       method: "PUT",
-      headers: { "Content-Type": "application/json" },
+      headers: putHeaders,
       body: payloadJson,
     });
     const json = await res.json();
+    if (res.status === 409 || json.conflict) {
+      state._savingProject = false;
+      showToast("⚠️ Project changed on disk since loaded. Reloading latest from server...", 6000);
+      if (confirm("Project config changed on disk (e.g. Auto-Critique QA update). Reload latest version cleanly? (Cancel keeps your unsaved edits in memory.)")) {
+        await selectProject(state.currentSlug, state.currentConfigFile);
+        markProjectDirty(false);
+      }
+      return false;
+    }
     if (json.success) {
+      if (json.config_mtime != null) state.projectConfigMtime = json.config_mtime;
       const clearedIds = Array.isArray(json.purged_scene_ids) ? json.purged_scene_ids : purgeIds;
       window.purgeLocalSceneAssetsAfterSave?.(clearedIds);
       (state.projectData.scenes || []).forEach((s) => { if (s && s._freshSceneTakes) delete s._freshSceneTakes; });

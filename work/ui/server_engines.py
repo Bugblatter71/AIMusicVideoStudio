@@ -78,6 +78,10 @@ try: from .server_queue_history import record_done_items, resolve_completion_met
 except ImportError:
     try: from work.ui.server_queue_history import record_done_items, resolve_completion_meta
     except ImportError: from server_queue_history import record_done_items, resolve_completion_meta
+try: from .server_critique import schedule_idle_vlm_drain, schedule_post_render_critique
+except ImportError:
+    try: from work.ui.server_critique import schedule_idle_vlm_drain, schedule_post_render_critique
+    except ImportError: from server_critique import schedule_idle_vlm_drain, schedule_post_render_critique
 
 
 def ensure_engine_state(srv) -> None:
@@ -390,44 +394,34 @@ def kill_engine_render(srv, target_slug: str | None = None, backend: str | None 
 
     if active_proj:
         cleanup_after_kill(srv, active_proj, targets, target_b, target_stem, killed_stems, still_running, still_active_stems)
-    lbl_done = f"{ENGINE_LABELS[target_b]} ({target_stem or 'engine'})" if target_b else "Render process"
-    srv.broadcast_log(f"[Studio UI] {lbl_done} stopped.")
+    if target_b in (None, "local") and not target_stem:
+        _ui_mod("server_local_worker").shutdown_persistent_local_worker(srv, terminate_wait_s=1.5)
+    lbl = f"{ENGINE_LABELS[target_b]} ({target_stem or 'engine'})" if target_b else "Render process"
+    srv.broadcast_log(f"[Studio UI] {lbl} stopped.")
+
+
+def _ui_mod(name: str):
+    import importlib
+    for pkg in ("work.ui.", "ui.", ""):
+        try: return importlib.import_module(f"{pkg}{name}")
+        except ImportError: continue
+    return importlib.import_module(name)
 
 
 def _call_execute(srv, cmd_args: list[str], slug: str, backend: str, slot_id: str | None = None, target_filename: str | None = None) -> int:
-    try:
-        from work.ui import server_workers as sw
-    except ImportError:
-        try: from ui import server_workers as sw
-        except ImportError: import server_workers as sw
-    fn = getattr(srv, "execute_single_render", sw.execute_single_render)
-    if fn is sw.execute_single_render:
-        return fn(cmd_args, slug, engine_tag=backend, slot_id=slot_id, target_filename=target_filename)
-    return fn(cmd_args, slug)
-
-
-def _sw_mod():
-    try:
-        from work.ui import server_workers as sw
-        return sw
-    except ImportError:
-        try: from ui import server_workers as sw; return sw
-        except ImportError: import server_workers as sw; return sw
+    return _ui_mod("server_local_worker").call_engine_execute(srv, _ui_mod("server_workers"), cmd_args, slug, backend, slot_id=slot_id, target_filename=target_filename)
 
 
 def _schedule_stitch(srv, config_path: str, slug: str) -> None:
-    sw = _sw_mod()
+    sw = _ui_mod("server_workers")
     with sw.stitch_lock:
         if sw.stitch_in_progress or getattr(sw, "_stitch_spawning", False):
-            srv.stitch_pending = True
-            return
+            srv.stitch_pending = True; return
         sw._stitch_spawning = True
     def _go():
-        try:
-            srv.run_stitch_worker(config_path, slug)
+        try: srv.run_stitch_worker(config_path, slug)
         finally:
-            with sw.stitch_lock:
-                sw._stitch_spawning = False
+            with sw.stitch_lock: sw._stitch_spawning = False
     threading.Thread(target=_go, daemon=True).start()
 
 
@@ -442,7 +436,7 @@ def _wake_ready_engines(srv, project_slug: str, session_id: int, config_path: st
 
 
 def _coordinator_maybe_finish(srv, project_slug: str, session_id: int, config_path: str, queue_file: Path) -> None:
-    sw = _sw_mod()
+    sw = _ui_mod("server_workers")
     while getattr(srv, "stitch_in_progress", False) or getattr(sw, "_stitch_spawning", False):
         time.sleep(0.1)
     with srv.render_lock:
@@ -486,7 +480,7 @@ def _coordinator_maybe_finish(srv, project_slug: str, session_id: int, config_pa
             srv._session_failed_engines = set()
     if not had_failure and not rendered_any:
         srv.broadcast_log("[Studio UI Queue] No passes currently queued for enabled engines.")
-    srv.broadcast_log("[Studio UI Queue] Queue runner idle.")
+    srv.broadcast_log("[Studio UI Queue] Queue runner idle."); schedule_idle_vlm_drain(srv, config_path, project_slug)
 
 
 def _spawn_engine_slot(srv, project_slug: str, backend: str, session_id: int, config_path: str) -> None:
@@ -583,12 +577,14 @@ def _spawn_engine_slot(srv, project_slug: str, backend: str, session_id: int, co
 
                 with srv.queue_file_lock:
                     cur_items = read_queue_json_locked(srv, queue_file) or items
+                    done_tid = None
                     for it in cur_items:
                         if it.get("output_filename") == out_fn:
                             if code == 0:
-                                it.update({"status": "completed", "needs_render": False, "reason": "COMPLETED", **resolve_completion_meta(proj_dir, out_fn, t0, t_done, t_elapsed)})
-                                it.pop("user_skipped_hash", None)
-                                it.pop("error", None)
+                                comp_meta = resolve_completion_meta(proj_dir, out_fn, t0, t_done, t_elapsed)
+                                done_tid = comp_meta.get("take_id")
+                                it.update({"status": "completed", "needs_render": False, "reason": "COMPLETED", **comp_meta})
+                                it.pop("user_skipped_hash", None); it.pop("error", None)
                                 try: record_done_items(srv, proj_dir, [it], only_completed=True)
                                 except Exception: pass
                             else:
@@ -626,15 +622,16 @@ def _spawn_engine_slot(srv, project_slug: str, backend: str, session_id: int, co
                         try: srv.compute_fast_project_queue(project_slug, force_recheck=False)
                         except Exception: pass
                         srv.broadcast_log("[ANCHORS_UPDATED]")
+                        try: schedule_post_render_critique(srv, config_path, project_slug, out_fn, is_anchor=True, take_id=done_tid, backend=b)
+                        except Exception: pass
                     wake_enabled_engine_workers(srv, project_slug)
                     if not is_anchor and "_Pass1_Left" not in out_fn:
-                        _schedule_stitch(srv, config_path, project_slug)
+                        _schedule_stitch(srv, config_path, project_slug); schedule_post_render_critique(srv, config_path, project_slug, out_fn, scene_id=next_task.get("scene_id"), take_id=done_tid, backend=b)
                 else:
                     with srv.render_lock:
                         srv._session_failed_code = code
                         fe = getattr(srv, "_session_failed_engines", None)
-                        if not isinstance(fe, set):
-                            srv._session_failed_engines = set()
+                        if not isinstance(fe, set): srv._session_failed_engines = set()
                         srv._session_failed_engines.add(b)
                     mark_task_failed_status(srv, proj_dir, b, out_fn, code)
                     srv.broadcast_log(f"[Studio UI Error] [{ENGINE_LABELS[b]}] Render failed for {out_fn} (exit code {code}). Engine paused.")
@@ -655,6 +652,9 @@ def _spawn_engine_slot(srv, project_slug: str, backend: str, session_id: int, co
                 srv.engine_slots[b].pop(slot_id, None)
                 _sync_engine_worker_summary(srv, b, force_sync=True)
                 should_wake = bool(getattr(srv, "queue_worker_active", False) and srv.current_worker_id == session_id)
+                local_empty = (b == "local" and not any(s.get("running") for s in srv.engine_slots["local"].values()))
+            if local_empty:
+                _ui_mod("server_local_worker").shutdown_persistent_local_worker(srv)
             if should_wake:
                 wake_enabled_engine_workers(srv, project_slug)
             _coordinator_maybe_finish(srv, project_slug, session_id, config_path, queue_file)

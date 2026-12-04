@@ -510,13 +510,14 @@ def handle_media_stream(handler, subpath: str):
 
         if strip_file and strip_file.exists():
             target_file = strip_file
-    elif category == "renders" and len(parts) >= 3:
+    elif category in ("renders", "critique") and len(parts) >= 3:
         rel_parts = [pt for pt in parts[2:] if pt]
         if any(pt in ("..", ".") for pt in rel_parts):
             handler.send_error_json("Forbidden path traversal", status=HTTPStatus.FORBIDDEN)
             return
+        base_dir = (proj_dir / "work" / "critique") if category == "critique" else pdirs_media["renders"]
         if rel_parts:
-            cand = resolve_path_under_dir(pdirs_media["renders"], "/".join(rel_parts))
+            cand = resolve_path_under_dir(base_dir, "/".join(rel_parts))
             if cand is not None and cand.is_file():
                 target_file = cand
 

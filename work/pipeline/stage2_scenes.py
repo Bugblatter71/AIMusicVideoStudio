@@ -179,10 +179,11 @@ def run_stage2_scenes(
             actual_render_start = rendered_start if is_covered else target_render_start
             actual_render_end = rendered_end if is_covered else target_render_end
 
+            audio_render_start = round(target_render_start * ctx.model_fps(vrspec)) / max(1.0, float(ctx.model_fps(vrspec)))
             if mode in ("duet_method_a", "duet_a"):
-                wav_path = ctx.resolve_scene_stereo_audio(sid, stem_l, stem_r, target_render_start, gen_dur, frames)
+                wav_path = ctx.resolve_scene_stereo_audio(sid, stem_l, stem_r, audio_render_start, gen_dur, frames)
             else:
-                wav_path = ctx.resolve_scene_audio(sid, stem_key, target_render_start, gen_dur, frames)
+                wav_path = ctx.resolve_scene_audio(sid, stem_key, audio_render_start, gen_dur, frames)
             raw_prompt = compile_modular_scene_prompt(sc, pass_num=None)
             prompt_for_task = resolve_marker_prompt(raw_prompt, target_render_start, ctx.markers, fps=ctx.model_fps(vrspec))
             scene_seed = int(sc.get("seed") if sc.get("seed") is not None else (sc.get("seed_m") or 1000))
@@ -320,8 +321,9 @@ def run_stage2_scenes(
             default_f = "silent" if mode == "gva_male_left_silent_right" else "female"
             stem_f = sc.get("stem_f") or sc.get("stem_p2") or default_f
 
-            wav_m = ctx.resolve_scene_audio(sid, stem_m, target_render_start, gen_dur, frames)
-            wav_f = ctx.resolve_scene_audio(sid, stem_f, target_render_start, gen_dur, frames)
+            audio_render_start = round(target_render_start * ctx.model_fps(vrspec_p2)) / max(1.0, float(ctx.model_fps(vrspec_p2)))
+            wav_m = ctx.resolve_scene_audio(sid, stem_m, audio_render_start, gen_dur, frames)
+            wav_f = ctx.resolve_scene_audio(sid, stem_f, audio_render_start, gen_dur, frames)
 
             split_x = float(sc.get("split_x", 0.50))
             mask_path = ctx.ensure_right_mask(frames, split_x, res_str)

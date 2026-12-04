@@ -325,6 +325,7 @@ async function selectProject(slug, configFile = null) {
     const [json] = await Promise.all([projFetch, window._modelsReadyPromise || Promise.resolve(), charsPromise]);
     if (state.currentSlug !== slug || state._projectLoadSeq !== loadSeq) return;
     state.projectData = json.data; state.assets = json.assets; state.currentConfigFile = json.config_file;
+    state.projectConfigMtime = json.config_mtime ?? null;
     if (state.charactersData) state.projectData.characters = state.charactersData;
     _saveLastOpenedProject(slug, json.config_file);
     if (selEl && json.config_file) selEl.value = `${slug}:::${json.config_file}`;
@@ -349,7 +350,7 @@ async function refreshProjectAssets(silent = false) {
   const q = state.currentConfigFile ? `?config=${encodeURIComponent(state.currentConfigFile)}` : "";
   try {
     const res = await fetch(`/api/project/${state.currentSlug}${q}`), json = await res.json();
-    if (!state.isDirty) { state.projectData = json.data; window.initProjectHistory?.(); }
+    if (!state.isDirty) { state.projectData = json.data; state.projectConfigMtime = json.config_mtime ?? state.projectConfigMtime; window.initProjectHistory?.(); }
     state.assets = json.assets;
     for (const k in canvasImageCache) delete canvasImageCache[k];
     updateAnchorStudioUI(); updateInspectorAnchorsDropdown(); updateInspectorStemsDropdown(); redrawTimeline();

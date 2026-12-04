@@ -60,7 +60,7 @@ def get_state_hashes_file(proj_dir: Path) -> Path:
 def save_state_hashes_data(proj_dir: Path, data: dict) -> None:
     from .media_utils import atomic_write_json, locked_file_op
     pdir = Path(proj_dir)
-    th = data.get("task_hashes") or data.get("tasks") or {}
+    th = data.get("tasks") or data.get("task_hashes") or {}
     data["task_hashes"] = data["tasks"] = th
     jdir = resolve_project_dirs(pdir)["jobs"]
     jdir.mkdir(parents=True, exist_ok=True)
@@ -328,9 +328,9 @@ def restore_previous_active_take_if_missing(ctx, sid: str, out_name: str, out_mp
 def after_scene_render(
     ctx, sc: dict, pass_num: int | None, out_name: str, out_mp4: Path,
     t_hash: str, t_dict: dict, elapsed: float, state: dict,
-    created_at: float | None = None, preserve_existing_active: bool = True,
+    created_at: float | None = None, preserve_existing_active: bool = False,
 ) -> dict:
-    """Post-render hook: Archives generated clip into vault; keeps previously chosen active take if present."""
+    """Post-render hook: Archives generated clip into vault and activates it by default (unless preserve_existing_active=True)."""
     out_mp4, renders_dir = Path(out_mp4), Path(getattr(ctx, "renders_dir", None) or (ctx.project_dir / "work" / "renders"))
     sid = sc.get("id") or out_name.split("_")[0]
     t_hash_prefix = t_hash[:12] if t_hash else "take"

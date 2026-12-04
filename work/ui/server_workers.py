@@ -100,9 +100,15 @@ def kill_active_render(target_slug: str | None = None, backend: str | None = Non
     _se().kill_engine_render(_srv(), target_slug=target_slug, backend=backend, filename=filename)
 
 
-def execute_single_render(cmd_args: list[str], project_slug: str, engine_tag: str | None = None, slot_id: str | None = None, target_filename: str | None = None) -> int:
-    """Executes a single engine task synchronously while streaming stdout/stderr."""
-    srv = _srv()
+def prepare_render_execution(
+    srv,
+    cmd_args: list[str],
+    project_slug: str,
+    engine_tag: str | None = None,
+    slot_id: str | None = None,
+    target_filename: str | None = None,
+) -> tuple[str | None, str, str, dict[str, str], list[str]]:
+    """Initializes render state, clears cancel flags, snapshots checkpoint, and prepares runner env/args."""
     se = _se()
     se.ensure_engine_state(srv)
     b_tag = se.norm_engine(engine_tag) if engine_tag else None
@@ -154,12 +160,57 @@ def execute_single_render(cmd_args: list[str], project_slug: str, engine_tag: st
                 except Exception:
                     pass
 
-    srv.broadcast_log(f"[Studio UI] Executing: {' '.join(cmd_args)}")
     py_exec = srv.resolve_engine_python()
     env = _subprocess_env()
     clean_cmd_args = [str(a) for a in cmd_args if a is not None and str(a).strip()]
     if getattr(srv, "dummy_render_mode", False) and "--dummy" not in clean_cmd_args:
         clean_cmd_args.append("--dummy")
+    return b_tag, t_stem, py_exec, env, clean_cmd_args
+
+
+def attach_render_process(srv, proc, b_tag: str | None, slot_id: str | None) -> None:
+    """Attaches active subprocess to Studio slot, engine worker, and legacy process pointers."""
+    with srv.render_lock:
+        if b_tag:
+            if slot_id and slot_id in srv.engine_slots[b_tag]:
+                srv.engine_slots[b_tag][slot_id]["active_process"] = proc
+            srv.engine_workers[b_tag]["active_process"] = proc
+        if srv.active_process is None or b_tag in (None, "local"):
+            srv.active_process = proc
+
+
+def finalize_render_process(srv, proc, b_tag: str | None, slot_id: str | None, exit_code: int) -> None:
+    """Detaches completed subprocess handles and updates idle status when queue is inactive."""
+    se = _se()
+    with srv.render_lock:
+        if b_tag:
+            if slot_id and slot_id in srv.engine_slots[b_tag] and srv.engine_slots[b_tag][slot_id].get("active_process") is proc:
+                srv.engine_slots[b_tag][slot_id]["active_process"] = None
+            if srv.engine_workers[b_tag].get("active_process") is proc:
+                srv.engine_workers[b_tag]["active_process"] = next((s.get("active_process") for s in srv.engine_slots[b_tag].values() if s.get("active_process") is not None), None)
+        if srv.active_process is proc:
+            srv.active_process = next((srv.engine_workers[x]["active_process"] for x in se.ENGINES if srv.engine_workers[x].get("active_process") is not None), None)
+        if not getattr(srv, "queue_worker_active", False) and not any(srv.engine_workers[x]["running"] for x in se.ENGINES):
+            srv.render_status["running"] = False
+            srv.render_status["exit_code"] = exit_code
+
+
+def is_stop_triggered(srv, b_tag: str | None, slot_id: str | None) -> bool:
+    """Checks whether cancellation/stop has been requested for the active slot or session."""
+    if b_tag:
+        slot_obj = srv.engine_slots[b_tag].get(slot_id) if slot_id else None
+        return bool(slot_obj.get("stop_requested") if slot_obj is not None else srv.engine_workers[b_tag]["stop_requested"])
+    return bool(not getattr(srv, "queue_worker_active", False) and srv.render_status.get("running") is False)
+
+
+def execute_single_render(cmd_args: list[str], project_slug: str, engine_tag: str | None = None, slot_id: str | None = None, target_filename: str | None = None) -> int:
+    """Executes a single engine task synchronously while streaming stdout/stderr."""
+    srv = _srv()
+    se = _se()
+    b_tag, _t_stem, py_exec, env, clean_cmd_args = prepare_render_execution(
+        srv, cmd_args, project_slug, engine_tag=engine_tag, slot_id=slot_id, target_filename=target_filename,
+    )
+    srv.broadcast_log(f"[Studio UI] Executing: {' '.join(cmd_args)}")
     full_cmd = [py_exec, "-u", str(srv.RUNNER_SCRIPT)] + clean_cmd_args
 
     proc = None
@@ -176,22 +227,11 @@ def execute_single_render(cmd_args: list[str], project_slug: str, engine_tag: st
             bufsize=1,
             env=env,
         )
-        with srv.render_lock:
-            if b_tag:
-                if slot_id and slot_id in srv.engine_slots[b_tag]:
-                    srv.engine_slots[b_tag][slot_id]["active_process"] = proc
-                srv.engine_workers[b_tag]["active_process"] = proc
-            if srv.active_process is None or b_tag in (None, "local"):
-                srv.active_process = proc
+        attach_render_process(srv, proc, b_tag, slot_id)
 
         stop_triggered = False
         while True:
-            if b_tag:
-                slot_obj = srv.engine_slots[b_tag].get(slot_id) if slot_id else None
-                if (slot_obj.get("stop_requested") if slot_obj is not None else srv.engine_workers[b_tag]["stop_requested"]):
-                    stop_triggered = True
-                    break
-            elif not getattr(srv, "queue_worker_active", False) and srv.render_status.get("running") is False:
+            if is_stop_triggered(srv, b_tag, slot_id):
                 stop_triggered = True
                 break
             try:
@@ -223,17 +263,7 @@ def execute_single_render(cmd_args: list[str], project_slug: str, engine_tag: st
         if proc is not None and proc.stdout:
             try: proc.stdout.close()
             except Exception: pass
-        with srv.render_lock:
-            if b_tag:
-                if slot_id and slot_id in srv.engine_slots[b_tag] and srv.engine_slots[b_tag][slot_id].get("active_process") is proc:
-                    srv.engine_slots[b_tag][slot_id]["active_process"] = None
-                if srv.engine_workers[b_tag].get("active_process") is proc:
-                    srv.engine_workers[b_tag]["active_process"] = next((s.get("active_process") for s in srv.engine_slots[b_tag].values() if s.get("active_process") is not None), None)
-            if srv.active_process is proc:
-                srv.active_process = next((srv.engine_workers[x]["active_process"] for x in se.ENGINES if srv.engine_workers[x].get("active_process") is not None), None)
-            if not getattr(srv, "queue_worker_active", False) and not any(srv.engine_workers[x]["running"] for x in se.ENGINES):
-                srv.render_status["running"] = False
-                srv.render_status["exit_code"] = exit_code
+        finalize_render_process(srv, proc, b_tag, slot_id, exit_code)
 
     srv.broadcast_log(f"[Studio UI] Finished single render (exit code {exit_code})")
     return exit_code
@@ -256,6 +286,14 @@ def run_anchor_worker(config_path: str, project_slug: str, anchor_args: list[str
             except Exception:
                 pass
             srv.broadcast_log("[ANCHORS_UPDATED]")
+            try:
+                try: from .server_critique import schedule_post_render_critique
+                except ImportError:
+                    try: from work.ui.server_critique import schedule_post_render_critique
+                    except ImportError: from server_critique import schedule_post_render_critique
+                schedule_post_render_critique(srv, config_path, project_slug, str(anchor_args[0] if anchor_args else ""), is_anchor=True)
+            except Exception:
+                pass
     finally:
         if held:
             with srv.render_lock:

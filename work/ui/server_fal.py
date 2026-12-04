@@ -383,6 +383,12 @@ def enrich_queue_with_fal_metadata(
         itm["backend"] = backend
         if vrspec.get("model_type"):
             itm["model_type"] = str(vrspec["model_type"])
+        if ctx is not None and sc is not None:
+            try:
+                res_q = str(itm.get("resolution") or default_res)
+                itm["spatial_upsampling"] = str(ctx.resolve_scene_spatial_upsampling(sc, vrspec, res_str=res_q, pass_num=pass_num) or "")
+            except Exception:
+                pass
         if backend in ("fal", "minimax"):
             dur_s = float(itm.get("duration") or 5.0)
             res_s = str(itm.get("resolution") or default_res)

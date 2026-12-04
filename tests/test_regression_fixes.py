@@ -728,6 +728,23 @@ assert.strictEqual(ctx.state.activeRenderTask.filename, "S02.mp4");
   assert.strictEqual(orderNames(), JSON.stringify(["S01_solo", "S03_solo", "S02_Pass1", "S02_Pass2"]));
   await ctx.window.sortRenderQueue("scene");
   assert.strictEqual(orderNames(), JSON.stringify(["S01_solo", "S02_Pass1", "S02_Pass2", "S03_solo"]));
+  // Model sort: groups anchors first, clusters same (model_type, spatial_upsampling), and keeps continue_from parents ahead
+  ctx.state.projectData.scenes = [
+    { id: "S01", start: 0, end: 5 }, { id: "S02", start: 5, end: 10 },
+    { id: "S03", start: 10, end: 15 }, { id: "S04", start: 15, end: 20 },
+  ];
+  ctx.state.renderQueue = [
+    { idx: 1, id: "S01_solo", output_filename: "S01_solo", filename: "S01_solo.mp4", scene_id: "S01", backend: "local", model_type: "minimax_h3_ref2va", status: "queued" },
+    { idx: 2, id: "S02_solo", output_filename: "S02_solo", filename: "S02_solo.mp4", scene_id: "S02", backend: "local", model_type: "minimax_h3_fl2va", spatial_upsampling: "h3_vae*2", status: "queued" },
+    { idx: 3, id: "S03_solo", output_filename: "S03_solo", filename: "S03_solo.mp4", scene_id: "S03", backend: "local", model_type: "minimax_h3_ref2va", continue_from: "S02", status: "queued" },
+    { idx: 4, id: "S04_solo", output_filename: "S04_solo", filename: "S04_solo.mp4", scene_id: "S04", backend: "local", model_type: "minimax_h3_fl2va", spatial_upsampling: "", status: "queued" },
+    { idx: 5, id: "A05", output_filename: "A05_Start", filename: "A05_Start.jpg", stage: "anchor", scene_id: "A05", backend: "local", model_type: "flux2_klein", status: "queued" },
+  ];
+  await ctx.window.sortRenderQueue("model");
+  assert.strictEqual(orderNames(), JSON.stringify(["A05_Start", "S04_solo", "S02_solo", "S01_solo", "S03_solo"]));
+  // Second click reverses scene model batch order while keeping anchors first and S03 after its continue_from S02
+  await ctx.window.sortRenderQueue("model");
+  assert.strictEqual(orderNames(), JSON.stringify(["A05_Start", "S01_solo", "S02_solo", "S03_solo", "S04_solo"]));
   console.log("FRONTEND_REG_OK");
 })().catch((err) => { console.error(err); process.exit(1); });
 """
@@ -1675,7 +1692,8 @@ assert.strictEqual(ctx.document.getElementById("activeTaskHeaderRow").style.disp
 assert.strictEqual(ctx.document.getElementById("activeTaskTitle").style.display, "none");
 assert.strictEqual(ctx.document.getElementById("activeTaskTimer").style.display, "none");
 assert.strictEqual(ctx.document.getElementById("activeTaskDetails").style.display, "none");
-assert.ok(ctx.document.getElementById("queueTableHead").innerHTML.includes(">Model</th>"));
+assert.ok(ctx.document.getElementById("queueTableHead").innerHTML.includes('data-sort="model"'));
+assert.ok(ctx.document.getElementById("queueTableHead").innerHTML.includes(">Model<span"));
 assert.ok(ctx.document.getElementById("queueTableBody").innerHTML.includes("minimax_h3_fl2va_pruned_pdd"));
 
 // Failed tasks remain visible in default Pending (queued) tab with Retry + Delete controls

@@ -743,6 +743,76 @@ class TestSeamlessChaining(unittest.TestCase):
             self.assertGreater(g2_new - b2_new, 80)
             self.assertGreater(rs2a_new[1] - rs2a_new[2], 80)
 
+    def test_10_micro_blend_and_global_fps_grid_zero_audio_drift(self):
+        from pipeline.seam_normalize import stitch_seamless_chunks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # 1. Verify micro_blend_frames=2 preserves exact cumulative frame count (no -blend_f * (N-1) drift!)
+            c_clips: list[Path] = []
+            for idx, (col, nf) in enumerate((("red", 24), ("green", 24), ("blue", 24)), 1):
+                cp = tdir / f"c{idx}.mp4"
+                subprocess.run(
+                    [
+                        str(self.ffmpeg), "-y", "-v", "error", "-f", "lavfi",
+                        "-i", f"color=c={col}:s=320x180:r=24",
+                        "-frames:v", str(nf), "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(cp),
+                    ],
+                    check=True,
+                )
+                c_clips.append(cp)
+            stitched = tdir / "stitched_mb2.mp4"
+            ok = stitch_seamless_chunks(
+                self.ffmpeg, c_clips, stitched,
+                seam_settings={"color_match": False, "texture_clamp": False, "micro_blend_frames": 2},
+                fps=24.0,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(probe_video_frames(self.ffmpeg, stitched), 72)
+
+            # Verify c3 still begins on schedule at t=2.00s..2.96s (frames 48..71, blue channel dominant at 2.50s)
+            raw_blue = subprocess.check_output(
+                [str(self.ffmpeg), "-v", "error", "-ss", "2.15", "-i", str(stitched), "-frames:v", "1", "-vf", "scale=8:8", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+            )
+            self.assertGreater(raw_blue[2] - raw_blue[1], 100)
+
+            # 2. Verify fractional chunk boundaries snap onto global fps grid cleanly (exact sum == exp_f)
+            pdir, cfg_path = self._build_proj(tdir, slug="grid_sync_proj")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["scenes"] = [
+                {
+                    "id": "S01", "start": 1.10, "end": 11.35, "mode": "solo", "stem": "male",
+                    "anchor": "A01_start.jpg", "renderer": 1, "prompt": "Sing cleanly", "seed": 301,
+                    "chunks": [
+                        {"id": "c01", "start_offset": 0.00, "end_offset": 3.58, "prompt": "c1", "seed": 301},
+                        {"id": "c02", "start_offset": 3.58, "end_offset": 7.15, "prompt": "c2", "seed": 302},
+                        {"id": "c03", "start_offset": 7.15, "end_offset": 10.25, "prompt": "c3", "seed": 303},
+                    ],
+                }
+            ]
+            cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+            ctx = ProjectContext(cfg_path)
+            state = ctx.load_state_hashes()
+            recorded_starts: list[tuple[str, float]] = []
+            orig_rsa = ctx.resolve_scene_audio
+            def _track_audio(sid, stem_key, start_s, gen_dur, frames):
+                recorded_starts.append((sid, start_s))
+                return orig_rsa(sid, stem_key, start_s, gen_dur, frames)
+            with mock.patch.object(ctx, "resolve_scene_audio", side_effect=_track_audio):
+                run_stage2_scenes(ctx, LazyWgpSession(ctx), state, ["ALL"], set(), dummy_render=True, no_stitch=True)
+            cstate = json.loads((ctx.renders_dir / "chunks" / "S01" / "chunk_state.json").read_text(encoding="utf-8"))["chunks"]
+            total_cf = sum(cstate[k]["frames"] for k in ("c01", "c02", "c03"))
+            exp_f = int(round(11.35 * 24)) - int(round(1.10 * 24))
+            self.assertEqual(total_cf, exp_f)
+            # Chunk audio starts must align to exact (chunk_global_start_frame - eff_ov) / 24
+            f1 = int(round(1.10 * 24))
+            f2 = int(round((1.10 + 3.58) * 24))
+            f3 = int(round((1.10 + 7.15) * 24))
+            by_sid = {k: v for k, v in recorded_starts}
+            self.assertAlmostEqual(by_sid["S01_c01"], f1 / 24.0, places=4)
+            self.assertAlmostEqual(by_sid["S01_c02"], (f2 - 18) / 24.0, places=4)
+            self.assertAlmostEqual(by_sid["S01_c03"], (f3 - 18) / 24.0, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

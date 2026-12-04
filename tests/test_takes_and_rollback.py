@@ -243,12 +243,13 @@ class TestTakesAndRollback(unittest.TestCase):
         self.assertEqual(new_take["take_number"], 2)
         self.assertEqual(new_take["task_hash"], "hash_s01_v2")
 
-        # Verify manifest now has both takes and preserved previously selected Take 1 as active
+        # Verify manifest now has both takes and immediately activates newly rendered Take 2
         manifest = load_takes_manifest(self.proj_dir)
         takes = manifest["scenes"]["S01"]["takes"]
         self.assertEqual(len(takes), 2)
-        self.assertEqual(manifest["scenes"]["S01"]["active_take_id"], takes[0]["take_id"])
-        self.assertEqual(s01_render.stat().st_size, 60000)
+        self.assertTrue(new_take.get("_activated"))
+        self.assertEqual(manifest["scenes"]["S01"]["active_take_id"], takes[1]["take_id"])
+        self.assertEqual(s01_render.stat().st_size, 65000)
 
         # Both vault files must exist independently
         vault1 = self.proj_dir / "work" / "renders" / takes[0]["vault_rel_mp4"]
@@ -652,10 +653,10 @@ class TestTakesAndRollback(unittest.TestCase):
             ctx, sc, pass_num=None, out_name=out_name, out_mp4=s01_render,
             t_hash=h_v2, t_dict=t2_dict, elapsed=35.0, state=state
         )
-        # Take 1 remains active until user explicitly selects Take 2; activate Take 2 before testing Undo back to Take 1
-        self.assertEqual(s01_render.read_bytes()[:19], b"take_1_video_bytes_")
-        p_data_act = promote_take_to_active(self.proj_dir, self.config_file, "S01", tk2["take_id"])
-        self.assertEqual(p_data_act["active_take_id"], tk2["take_id"])
+        # Newly rendered Take 2 becomes active immediately without clicking "Use"
+        self.assertTrue(tk2.get("_activated"))
+        self.assertEqual(s01_render.read_bytes()[:19], b"take_2_video_bytes_")
+        self.assertEqual(load_takes_manifest(self.proj_dir)["scenes"]["S01"]["active_take_id"], tk2["take_id"])
 
         state["tasks"][out_name] = h_v2
         state["task_hashes"][out_name] = h_v2
@@ -707,7 +708,7 @@ class TestTakesAndRollback(unittest.TestCase):
         cfg["scenes"][0]["seed"] = 7777
         self.config_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
-        # 3. User selects S01 in Inspector: Take 1 remained active; Take 2 was added to vault without replacing Take 1
+        # 3. User selects S01 in Inspector: Take 2 became active immediately upon rendering
         h_get = DummyRequestHandler()
         handle_takes_api(h_get, "get_takes", path="/api/takes/test_slug/S01")
         self.assertEqual(h_get.sent_status, HTTPStatus.OK)
@@ -715,12 +716,7 @@ class TestTakesAndRollback(unittest.TestCase):
         self.assertEqual(len(takes_list), 2)
         take1_id = takes_list[0]["take_id"]
         take2_id = takes_list[1]["take_id"]
-        self.assertEqual(h_get.sent_json_data["active_take_id"], take1_id)
-
-        # User clicks 'Use' on Take 2 first, verifying activation switches cleanly, then restores Take 1 below
-        h_act2 = DummyRequestHandler()
-        handle_takes_api(h_act2, "activate", body={"project": "test_slug", "scene_id": "S01", "take_id": take2_id})
-        self.assertEqual(h_act2.sent_status, HTTPStatus.OK)
+        self.assertEqual(h_get.sent_json_data["active_take_id"], take2_id)
         self.assertEqual(s01_render.read_bytes()[:22], b"take2_experimental_v2_")
 
         # 4. User previews Take 1 video stream
@@ -1420,10 +1416,7 @@ vm.runInContext(unloadFnSrc + "\nwindow.unloadClipVideoPlayer = unloadClipVideoP
 
             manifest = load_takes_manifest(self.proj_dir)
             t1_id, t2_id = manifest["scenes"]["S03"]["takes"][0]["take_id"], manifest["scenes"]["S03"]["takes"][1]["take_id"]
-            self.assertEqual(manifest["scenes"]["S03"]["active_take_id"], t1_id)
-            promote_take_to_active(self.proj_dir, self.config_file, "S03", t2_id)
-            manifest_mid = load_takes_manifest(self.proj_dir)
-            self.assertEqual(manifest_mid["scenes"]["S03"]["active_take_id"], t2_id)
+            self.assertEqual(manifest["scenes"]["S03"]["active_take_id"], t2_id)
 
             # Activate Take 1 via handle_takes_api (which immediately runs compute_fast_project_queue)
             h_act = DummyRequestHandler()
@@ -2137,8 +2130,8 @@ for (const f of ['state_and_utils.js','markers_and_prompts.js','duet_repair.js',
         finally:
             server.PROJECTS_DIR = orig_pdir
 
-    def test_27_preserve_selected_active_take_across_new_scene_renders(self):
-        """New scene takes archive to vault without replacing the previously selected active ('Use') version."""
+    def test_27_activate_new_scene_takes_immediately_on_render(self):
+        """New scene takes archive to vault and become active immediately without requiring manual 'Use'."""
         import subprocess
         import server
         from pipeline.media_utils import resolve_ffmpeg_path
@@ -2201,18 +2194,20 @@ for (const f of ['state_and_utils.js','markers_and_prompts.js','duet_repair.js',
             meta2 = run_stage2_scenes(ctx2, LazyWgpSession(ctx2), sh2, force_scenes=[], regenerated_anchors=set(), dummy_render=True, no_stitch=True)
 
             mf2 = load_takes_manifest(self.proj_dir)
+            s01_t2 = mf2["scenes"]["S01"]["takes"][1]
             self.assertEqual(len(mf2["scenes"]["S01"]["takes"]), 2)
-            self.assertEqual(mf2["scenes"]["S01"]["active_take_id"], s01_t1["take_id"])
-            self.assertEqual(mf2["scenes"]["S01"]["active_takes"]["default"], s01_t1["take_id"])
-            self.assertEqual(s01_old_mp4.stat().st_size, t1_size)
+            self.assertEqual(mf2["scenes"]["S01"]["active_take_id"], s01_t2["take_id"])
+            self.assertEqual(mf2["scenes"]["S01"]["active_takes"]["default"], s01_t2["take_id"])
+            s01_new_mp4 = self.renders_dir / "S01_solo_960x544.mp4"
+            self.assertTrue(s01_new_mp4.is_file() and s01_new_mp4.stat().st_size > 1000)
 
-            # Two-pass duet: Pass 2 Take 2 links parent_p1_task_hash to newly rendered Pass 1 Take 2 while keeping Take 1s active
+            # Two-pass duet: Pass 2 Take 2 links parent_p1_task_hash to newly rendered Pass 1 Take 2 and activates both
             s02_p1_t2 = [t for t in mf2["scenes"]["S02"]["takes"] if t["pass_num"] == 1][1]
             s02_p2_t2 = [t for t in mf2["scenes"]["S02"]["takes"] if t["pass_num"] == 2][1]
             self.assertEqual(s02_p2_t2.get("parent_p1_task_hash"), s02_p1_t2.get("task_hash"))
-            self.assertEqual(mf2["scenes"]["S02"]["active_takes"]["p1"], s02_p1_t1["take_id"])
-            self.assertEqual(mf2["scenes"]["S02"]["active_takes"]["p2"], s02_p2_t1["take_id"])
-            self.assertEqual(mf2["scenes"]["S02"]["active_take_id"], s02_p2_t1["take_id"])
+            self.assertEqual(mf2["scenes"]["S02"]["active_takes"]["p1"], s02_p1_t2["take_id"])
+            self.assertEqual(mf2["scenes"]["S02"]["active_takes"]["p2"], s02_p2_t2["take_id"])
+            self.assertEqual(mf2["scenes"]["S02"]["active_take_id"], s02_p2_t2["take_id"])
 
             # Queue reports all passes UP-TO-DATE (doesn't loop re-rendering Take 2)
             q_after = server.compute_fast_project_queue("test_slug", force_recheck=True)

@@ -409,7 +409,7 @@
       className: "scene-card-title-row",
       innerHTML: `<span class="scene-id-pill">Scene ${escapeHtml(sc.id)}</span>${lockPill}`
         + `<span class="scene-time-meta">${buildMetaSummaryHtml(sc)}</span>`
-        + `<span class="scene-badge-pill" style="background:${qMeta.statusBg};color:${qMeta.statusColor};">${escapeHtml(qMeta.statusText)}</span>`,
+        + `<span class="scene-badge-pill" style="background:${qMeta.statusBg};color:${qMeta.statusColor};">${escapeHtml(qMeta.statusText)}</span>${window.renderSceneTabCritiquePill?.(sc, idx, qMeta) || ""}`,
       onclick: () => {
         if (window.focusSceneInTimeline) window.focusSceneInTimeline(idx);
         else state.selectedSceneIdx = idx;
@@ -707,6 +707,7 @@
       buildSceneHeader(sc, idx, qMeta),
       el("div", { className: "scene-card-body" }, buildVisualColumn(sc, idx, qMeta, anchorOpts), buildControlsColumn(sc, idx, cat, pOpen, fOpen)),
     );
+    window.appendSceneTabCritiqueInfo?.(card, sc, idx);
     if (sc.locked) {
       card.querySelectorAll(".scene-card-body input, .scene-card-body select, .scene-card-body textarea, .scene-card-body button").forEach((n) => {
         if (!n.classList.contains("btn-take-preview")) n.disabled = true;
@@ -746,7 +747,7 @@
     [["all", "All"], ["needs_render", `Needs Render (${qNeed})`], ["duet", "Duets"], ["silent", "Silent"], ["locked", `Locked (${lockedCount})`], ["unlocked", `Unlocked (${unlockedCount})`]].forEach(([k, lbl]) => {
       gL.appendChild(el("button", { type: "button", className: `scenes-filter-pill${activeFilter === k ? " active" : ""}`, dataset: { filterKey: k }, textContent: lbl, onclick: () => { activeFilter = k; renderSceneList(true); } }));
     });
-
+    window.appendSceneTabCritiqueFilters?.(gL, scenes, activeFilter, (k) => { activeFilter = k; renderSceneList(true); }, el);
     const listEl = el("div", { className: "scenes-list-container" });
     const renderCardsOnly = () => {
       listEl.innerHTML = "";
@@ -759,6 +760,7 @@
         if (activeFilter === "silent" && mc !== "silent_locked") return;
         if (activeFilter === "locked" && !sc.locked) return;
         if (activeFilter === "unlocked" && sc.locked) return;
+        if (window.filterSceneTabByCritique && !window.filterSceneTabByCritique(sc, activeFilter)) return;
         if (q && ![sc.id, sc.anchor, sc.anchor_end, sc.prompt, sc.prompt_m, sc.prompt_f, sc.negative_prompt].filter(Boolean).join(" ").toLowerCase().includes(q)) return;
         shown++;
         listEl.appendChild(buildSceneCard(sc, idx));

@@ -88,3 +88,32 @@ def read_json_dict(handler, max_bytes: int = 16 * 1024 * 1024) -> tuple[dict | N
     if not isinstance(data, dict):
         return None, "JSON request body must be an object"
     return data, None
+
+
+def track_request_cfg_mtime(handler, srv, path: str, body: dict | None = None) -> None:
+    """Captures the target project config path and pre-handler mtime on POST requests."""
+    from urllib.parse import unquote
+    slug = (body or {}).get("slug") or (body or {}).get("project") if isinstance(body, dict) else None
+    if not slug and path.startswith("/api/project/"):
+        seg = unquote(path[len("/api/project/"):].strip("/").split("/")[0])
+        if seg and seg not in ("characters", "anchors"):
+            slug = seg
+    cfg = None
+    if slug:
+        pd = resolve_project_dir_safe(srv.PROJECTS_DIR, str(slug))
+        if pd and pd.is_dir():
+            cfg_n = (body or {}).get("config") if isinstance(body, dict) else None
+            cfg = resolve_config_in_project_safe(pd, config_name=cfg_n)
+    handler._req_cfg_file = cfg
+    handler._req_cfg_mtime_before = round(cfg.stat().st_mtime, 6) if (cfg and cfg.is_file()) else None
+
+
+def maybe_send_cfg_mtime_header(handler, status) -> None:
+    """Emits X-Config-Mtime on successful POST/PUT requests that updated project JSON."""
+    if not (200 <= int(status) < 300) or getattr(handler, "command", "") not in ("POST", "PUT"):
+        return
+    cfg_p = getattr(handler, "_req_cfg_file", None)
+    if cfg_p is not None and cfg_p.is_file():
+        mt_now = round(cfg_p.stat().st_mtime, 6)
+        if handler.command == "PUT" or mt_now != getattr(handler, "_req_cfg_mtime_before", None):
+            handler.send_header("X-Config-Mtime", str(mt_now))
