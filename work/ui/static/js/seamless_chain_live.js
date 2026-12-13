@@ -95,11 +95,21 @@
     return `<div class="queue-chunk-subline" data-queue-chunks-sid="${sidU}">${pills}</div>`;
   };
 
+  function _findLiveQueueMatch(fn, stem) {
+    const q = window.state?.renderQueue || [];
+    if (fn || stem) {
+      return q.find((t) => (fn && (t.filename === fn || t.output_filename === fn || t.output_filename === stem)) || (stem && t.output_filename === stem)) || null;
+    }
+    return q.find((t) => t.status === "rendering" && Number(t.chunk_count) > 1) || null;
+  }
+
   function _resolveLiveChunkTag(task) {
     const fn = task?.filename || "", stem = task?.output_filename || fn.replace(/\.(mp4|jpg|png|webp)$/i, "");
-    const qMatch = (window.state?.renderQueue || []).find((t) =>
-      (fn && (t.filename === fn || t.output_filename === stem)) || (t.status === "rendering" && Number(t.chunk_count) > 1)
-    );
+    const qMatch = _findLiveQueueMatch(fn, stem);
+    if (qMatch && Number(qMatch.chunk_count || 0) < 2) {
+      const scMatch = (window.state?.projectData?.scenes || []).find((s) => String(s.id || "").toUpperCase() === String(qMatch.scene_id || "").toUpperCase());
+      if (scMatch && (!Array.isArray(scMatch.chunks) || scMatch.chunks.length < 2)) return null;
+    }
     const direct = task?.active_chunk?.chunk_id ? task.active_chunk : (task?.chunk_id ? { chunk_id: task.chunk_id, chunk_index: task.chunk_index, chunk_total: task.chunk_total } : null);
     const tag = direct || _extractChunkTagFromReason(task?.reason) || qMatch?.active_chunk || _extractChunkTagFromReason(qMatch?.reason);
     if (!tag?.chunk_id) return null;
@@ -236,9 +246,7 @@
     const bridge = window._seamlessChainBridge;
     const fn = payload.filename || "";
     const stem = payload.output_filename || fn.replace(/\.(mp4|jpg|png|webp)$/i, "");
-    const qMatch = (window.state?.renderQueue || []).find((t) =>
-      (fn && (t.filename === fn || t.output_filename === stem)) || (t.status === "rendering" && Number(t.chunk_count) > 1)
-    );
+    const qMatch = _findLiveQueueMatch(fn, stem);
     if (qMatch && Number(qMatch.chunk_count) > 1) {
       const tag = _extractChunkTagFromReason(payload.reason || qMatch.reason) || qMatch.active_chunk;
       if (tag && tag.chunk_id) {
@@ -281,8 +289,9 @@
     const sidU = String(curSc.id || "").toUpperCase();
     const curQ = (qMatch && String(qMatch.scene_id || "").toUpperCase() === sidU) ? qMatch : bridge?.findQueueItem?.(curSc.id);
     if (qMatch && String(qMatch.scene_id || "").toUpperCase() !== sidU && kind !== "load") return;
-    const liveTag = (kind !== "[QUEUE_DONE]" && (!qMatch || String(qMatch.scene_id || "").toUpperCase() === sidU))
-      ? (curQ?.active_chunk || _extractChunkTagFromReason(payload.reason))
+    const sameScenePayload = !qMatch || String(qMatch.scene_id || "").toUpperCase() === sidU;
+    const liveTag = (kind !== "[QUEUE_DONE]" && curQ)
+      ? (curQ.active_chunk || (sameScenePayload ? _extractChunkTagFromReason(payload.reason) : null) || _extractChunkTagFromReason(curQ.reason))
       : null;
     const activeCid = liveTag?.chunk_id ? String(liveTag.chunk_id).toLowerCase() : "";
     const nextKey = activeCid ? `${curSc.id}:${activeCid}` : "";
@@ -292,11 +301,11 @@
 
     const host = document.getElementById("seamlessChainHost");
     const hasCards = Boolean(host && host.querySelector("[data-chunk-card]"));
-    if (hasCards) bridge?.applyStatusesToDom?.(host, curSc, curQ);
     const needQueueSyncFetch = kind === "load" && hasCards && (curQ?.chunks_progress || []).some((cp) => {
       const card = host.querySelector(`[data-chunk-card="${cp.id}"]`);
-      return card && ((cp.status === "rendered" && !card.classList.contains("rendered")) || (cp.status !== "rendering" && card.classList.contains("rendering")));
+      return card && ((cp.status === "rendered" && !card.classList.contains("rendered")) || (cp.status !== "rendered" && card.classList.contains("rendered")) || (cp.status !== "rendering" && card.classList.contains("rendering")));
     });
+    if (hasCards) bridge?.applyStatusesToDom?.(host, curSc, curQ);
     if (cidChanged || kind === "[QUEUE_DONE]" || needQueueSyncFetch || (!hasCards && (kind === "[QUEUE_ACTIVE]" || kind === "load") && activeCid)) {
       bridge?.fetchChunkStatus?.(curSc);
     }
@@ -334,19 +343,172 @@
       }
       const selIdx = window.state?.selectedSceneIdx;
       const curSc = (selIdx !== null && selIdx !== undefined) ? window.state?.projectData?.scenes?.[selIdx] : null;
+      const isMidChunkRendered = Boolean(
+        payload.chunk_id && payload.state === "rendered"
+        && Number(payload.chunk_total || 0) > 1
+        && Number(payload.chunk_index || 0) > 0
+        && Number(payload.chunk_index || 0) < Number(payload.chunk_total || 0)
+      );
       if (curSc && (!payload.scene_id || String(curSc.id || "").toUpperCase() === String(payload.scene_id || "").toUpperCase())) {
         const host = document.getElementById("seamlessChainHost");
         if (host && host.querySelector("[data-chunk-card]")) bridge?.applyStatusesToDom?.(host, curSc, bridge?.findQueueItem?.(curSc.id));
         bridge?.fetchChunkStatus?.(curSc);
-        if (!payload.chunk_id || payload.state === "rendered") {
+        if (!payload.chunk_id || (payload.state === "rendered" && !isMidChunkRendered)) {
           window.refreshProjectAssets?.(true);
           if (!payload.chunk_id) bridge?.reloadPreview?.(curSc);
         }
-      } else if (!payload.state || payload.state === "rendered") {
+      } else if (!payload.state || (payload.state === "rendered" && !isMidChunkRendered)) {
         window.refreshProjectAssets?.(true);
       }
       if (window.state?.currentSlug) window.loadProjectQueue?.(window.state.currentSlug);
       if (payload.scene_id && !payload.state) window.showToast?.(`🧩 Updated seamless chunks for ${payload.scene_id}.`);
     } catch (_) {}
   };
+
+  let _trackedSeedSid = "";
+  let _trackedSeedVal = null;
+
+  function _getActiveScene() {
+    const idx = window.state?.selectedSceneIdx;
+    return (idx !== null && idx !== undefined) ? (window.state?.projectData?.scenes?.[idx] || null) : null;
+  }
+
+  function _syncChunkOverrideHints(sc) {
+    if (!sc) return;
+    if (_trackedSeedSid !== sc.id) {
+      _trackedSeedSid = sc.id;
+      _trackedSeedVal = sc.seed !== undefined && sc.seed !== null ? Number(sc.seed) : null;
+    }
+    const chunks = Array.isArray(sc.chunks) ? sc.chunks : [];
+    const customPromptIds = chunks
+      .map((c, i) => ((c?.prompt || "").trim() ? String(c.id || `c${i + 1}`).toUpperCase() : ""))
+      .filter(Boolean);
+
+    const promptGroup = document.getElementById("singlePromptGroup");
+    const scenePromptEl = document.getElementById("scenePrompt");
+    if (promptGroup && scenePromptEl) {
+      let banner = document.getElementById("scenePromptChunkOverrideBanner");
+      if (!banner) {
+        banner = document.createElement("div");
+        banner.id = "scenePromptChunkOverrideBanner";
+        banner.style.cssText = "display:none;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;margin-top:6px;padding:6px 9px;border-radius:6px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.38);color:#fde68a;font-size:11px;";
+        scenePromptEl.insertAdjacentElement("afterend", banner);
+      }
+      if (customPromptIds.length > 0) {
+        banner.style.display = "flex";
+        banner.innerHTML = "";
+        const txt = document.createElement("span");
+        txt.textContent = `🧩 Per-chunk prompt overrides active (${customPromptIds.join(", ")}) — chunks render their own prompts until cleared.`;
+        const acts = document.createElement("span");
+        acts.style.cssText = "display:inline-flex;gap:6px;flex-wrap:wrap;";
+        const btnOpen = document.createElement("button");
+        btnOpen.type = "button";
+        btnOpen.className = "btn btn-sm";
+        btnOpen.style.cssText = "font-size:10px;padding:2px 7px;";
+        btnOpen.textContent = "Edit Chunks";
+        btnOpen.addEventListener("click", () => {
+          window.setInspectorSubtab?.("chunks");
+          const tog = document.getElementById("seamlessChainToggle");
+          if (tog && tog.textContent.includes("Expand")) tog.click();
+          document.getElementById("seamlessChainHost")?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+        });
+        const btnClear = document.createElement("button");
+        btnClear.type = "button";
+        btnClear.className = "btn btn-sm";
+        btnClear.style.cssText = "font-size:10px;padding:2px 7px;background:rgba(245,158,11,0.2);color:#fef3c7;border-color:rgba(245,158,11,0.45);";
+        btnClear.textContent = "Use Scene Prompt";
+        btnClear.disabled = Boolean(sc.locked);
+        btnClear.addEventListener("click", () => {
+          const cur = _getActiveScene();
+          if (!cur || cur.locked || !Array.isArray(cur.chunks)) return;
+          cur.chunks.forEach((c) => { if (c && typeof c === "object") c.prompt = ""; });
+          window.markProjectDirty?.(true);
+          window.redrawTimeline?.();
+          window.recordHistorySnapshot?.(`Inherit scene prompt across ${cur.id} chunks`);
+          window.renderSeamlessChainPanel?.(cur);
+          window.showToast?.(`Cleared custom chunk prompts for ${cur.id} — chunks now inherit Scene Prompt.`);
+        });
+        acts.append(btnOpen, btnClear);
+        banner.append(txt, acts);
+      } else {
+        banner.style.display = "none";
+      }
+    }
+
+    const seedGrp = document.getElementById("singleSeedGroup");
+    if (seedGrp) {
+      let sHint = document.getElementById("sceneSeedChunkSyncBanner");
+      if (!sHint) {
+        sHint = document.createElement("div");
+        sHint.id = "sceneSeedChunkSyncBanner";
+        sHint.style.cssText = "display:none;align-items:center;justify-content:space-between;gap:4px;margin-top:3px;font-size:10px;color:#fcd34d;";
+        seedGrp.appendChild(sHint);
+      }
+      const base = Number(sc.seed ?? 1000) || 1000;
+      const diverged = chunks.some((c, i) => c?.seed !== undefined && c?.seed !== null && Number(c.seed) !== (base + i));
+      if (chunks.length > 0 && diverged) {
+        sHint.style.display = "flex";
+        sHint.innerHTML = "";
+        const lbl = document.createElement("span");
+        lbl.textContent = "🧩 Chunk seeds differ";
+        const btnSync = document.createElement("button");
+        btnSync.type = "button";
+        btnSync.className = "btn btn-sm";
+        btnSync.style.cssText = "font-size:9px;padding:1px 5px;";
+        btnSync.textContent = "Sync";
+        btnSync.disabled = Boolean(sc.locked);
+        btnSync.addEventListener("click", () => {
+          const cur = _getActiveScene();
+          if (!cur || cur.locked || !Array.isArray(cur.chunks)) return;
+          const b = Number(cur.seed ?? 1000) || 1000;
+          cur.chunks.forEach((c, i) => { if (c && typeof c === "object") c.seed = b + i; });
+          window.markProjectDirty?.(true);
+          window.recordHistorySnapshot?.(`Sync ${cur.id} chunk seeds to ${b}`);
+          window.renderSeamlessChainPanel?.(cur);
+          window.showToast?.(`Synced ${cur.chunks.length} chunk seeds on ${cur.id} to ${b}+i.`);
+        });
+        sHint.append(lbl, btnSync);
+      } else {
+        sHint.style.display = "none";
+      }
+    }
+  }
+  window.syncChunkOverrideHints = _syncChunkOverrideHints;
+
+  document.getElementById("btnRandomSeed")?.addEventListener("click", () => {
+    queueMicrotask(() => {
+      const sc = _getActiveScene();
+      if (!sc || sc.locked || !Array.isArray(sc.chunks) || !sc.chunks.length) return;
+      const base = Number(sc.seed ?? 1000) || 1000;
+      _trackedSeedSid = sc.id;
+      _trackedSeedVal = base;
+      sc.chunks.forEach((ch, idx) => {
+        if (ch && typeof ch === "object" && ch.seed !== undefined && ch.seed !== null) ch.seed = base + idx;
+      });
+      window.renderSeamlessChainPanel?.(sc);
+      window.showToast?.(`🎲 Rerolled ${sc.id} & ${sc.chunks.length} chunk seeds`);
+    });
+  });
+
+  document.getElementById("sceneSeed")?.addEventListener("input", () => {
+    queueMicrotask(() => {
+      const sc = _getActiveScene();
+      if (!sc || sc.locked || !Array.isArray(sc.chunks) || !sc.chunks.length) return;
+      const prev = _trackedSeedSid === sc.id ? _trackedSeedVal : null;
+      const next = Number(sc.seed ?? 1000) || 1000;
+      _trackedSeedSid = sc.id;
+      _trackedSeedVal = next;
+      if (prev !== null && sc.chunks.every((c, i) => c?.seed === undefined || c?.seed === null || Number(c.seed) === prev + i)) {
+        sc.chunks.forEach((c, i) => {
+          if (c && typeof c === "object" && c.seed !== undefined && c.seed !== null) c.seed = next + i;
+        });
+      }
+      window.renderSeamlessChainPanel?.(sc);
+    });
+  });
+
+  document.getElementById("seamlessChainHost")?.addEventListener("change", () => {
+    const sc = _getActiveScene();
+    if (sc) _syncChunkOverrideHints(sc);
+  });
 })();

@@ -29,6 +29,15 @@ def _sw():
         return sw
 
 
+def _sld():
+    try:
+        from work.ui import server_local_daemon as sld
+        return sld
+    except ImportError:
+        import server_local_daemon as sld
+        return sld
+
+
 def _wgp_config_mtime(srv) -> int | None:
     try:
         try:
@@ -65,7 +74,12 @@ def _get_state(srv) -> _WorkerState:
 
 
 def shutdown_persistent_local_worker(srv, terminate_wait_s: float = 3.0) -> None:
-    """Cleanly shuts down any idle/active persistent local worker process to free RAM/VRAM."""
+    """Cleanly shuts down any idle/active persistent local worker process or unloads local GPU daemon VRAM."""
+    if getattr(srv, "use_local_wgp_daemon", False):
+        try:
+            _sld().unload_local_wgp_daemon(srv)
+        except Exception:
+            pass
     se = _se()
     st = _get_state(srv)
     with st.lock:
@@ -243,6 +257,8 @@ def call_engine_execute(srv, sw_mod, cmd_args: list[str], slug: str, backend: st
     fn = getattr(srv, "execute_single_render", sw_mod.execute_single_render)
     if fn is not sw_mod.execute_single_render:
         return fn(cmd_args, slug)
+    if _se().norm_engine(backend) == "local" and getattr(srv, "use_local_wgp_daemon", False) and not getattr(srv, "dummy_render_mode", False):
+        return fn(cmd_args, slug, engine_tag=backend, slot_id=slot_id, target_filename=target_filename)
     if _se().norm_engine(backend) == "local" and bool(getattr(srv, "use_persistent_local_worker", True)):
         return execute_local_persistent_task(srv, cmd_args, slug, slot_id=slot_id, target_filename=target_filename)
     return fn(cmd_args, slug, engine_tag=backend, slot_id=slot_id, target_filename=target_filename)

@@ -1,0 +1,65 @@
+{
+ "scene_id": "S01",
+ "take_id": "take_d5b09f736b5e",
+ "take_key": "take_d5b09f736b5e:2393594:1796928965",
+ "clip": "S01_male_solo_960x544__d5b09f736b5e.mp4",
+ "created_at": 1796928966.294,
+ "tier0": {
+  "metrics": {
+   "frames": 124,
+   "duration": 5.167,
+   "expected_frames": 120,
+   "motion_median": 2.47,
+   "luma_flicker": 0.06,
+   "bg_motion_ref": 0.29,
+   "vocal_active_frac": 1.0,
+   "lipsync_r": 0.251,
+   "lipsync_lag_ms": -125,
+   "lipsync_cell": 11,
+   "chroma_mean": 134.52,
+   "chroma_max": 138.59,
+   "grain": 1.743,
+   "analysis_s": 0.3
+  },
+  "issues": []
+ },
+ "sheet": "",
+ "tier1": null,
+ "tier1_pending": true,
+ "take_number": 3,
+ "version": 1,
+ "latest_take_id": "take_d5b09f736b5e",
+ "latest_take_key": "take_d5b09f736b5e:2393594:1796928965",
+ "by_take": {
+  "take_d5b09f736b5e": {
+   "scene_id": "S01",
+   "take_id": "take_d5b09f736b5e",
+   "take_key": "take_d5b09f736b5e:2393594:1796928965",
+   "clip": "S01_male_solo_960x544__d5b09f736b5e.mp4",
+   "created_at": 1796928966.294,
+   "tier0": {
+    "metrics": {
+     "frames": 124,
+     "duration": 5.167,
+     "expected_frames": 120,
+     "motion_median": 2.47,
+     "luma_flicker": 0.06,
+     "bg_motion_ref": 0.29,
+     "vocal_active_frac": 1.0,
+     "lipsync_r": 0.251,
+     "lipsync_lag_ms": -125,
+     "lipsync_cell": 11,
+     "chroma_mean": 134.52,
+     "chroma_max": 138.59,
+     "grain": 1.743,
+     "analysis_s": 0.3
+    },
+    "issues": []
+   },
+   "sheet": "",
+   "tier1": null,
+   "tier1_pending": true,
+   "take_number": 3
+  }
+ }
+}

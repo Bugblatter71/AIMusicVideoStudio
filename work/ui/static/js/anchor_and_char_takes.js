@@ -373,14 +373,25 @@
       const slotData = anchorTakesCache[aid];
       const takes = slotData?.takes || [];
       const activeId = slotData?.active_take_id || "";
+      const cardEl = slotEl.closest(".anchor-card");
+      const pillEl = cardEl?.querySelector(".anchor-status-pill");
+      if (pillEl && takes.length > 0 && !activeId && pillEl.textContent.includes("Missing")) {
+        pillEl.textContent = `Review ${takes.length} Take${takes.length === 1 ? "" : "s"} — Pick Active`;
+        pillEl.style.cssText = "background:rgba(56,189,248,0.2);color:#7dd3fc;border:1px solid rgba(56,189,248,0.45);";
+        const thumbImg = cardEl?.querySelector(".anchor-thumb-imgwrap img");
+        if (thumbImg && takes[takes.length - 1]?.rel_path) {
+          thumbImg.src = `/media/${slug}/anchor/${takes[takes.length - 1].rel_path}?t=${takes[takes.length - 1].created_at || ""}`;
+        }
+      }
       slotEl.innerHTML = "";
       if (!takes.length) return;
 
+      const hasUnreviewed = !activeId || (takes[takes.length - 1]?.take_id !== activeId);
       const box = document.createElement("div");
       box.className = "anchor-takes-box";
       const hdr = document.createElement("div");
-      hdr.style.cssText = "display:flex;justify-content:space-between;align-items:center;font-size:10.5px;font-weight:700;color:#c4b5fd;";
-      hdr.innerHTML = `<span style="cursor:pointer;" title="Open full Takes Gallery for [${aid}]">🖼️ Takes Vault (${takes.length})</span><button type="button" class="btn-mini" data-tact="open-gallery" style="font-size:10px;padding:1px 7px;color:#38bdf8;border-color:rgba(56,189,248,0.4);">🔍 Open Gallery (${takes.length})</button>`;
+      hdr.style.cssText = "display:flex;justify-content:space-between;align-items:center;font-size:10.5px;font-weight:700;color:#c4b5fd;gap:4px;";
+      hdr.innerHTML = `<span style="cursor:pointer;" title="Open full Takes Gallery for [${aid}]">🖼️ Takes Vault (${takes.length})${hasUnreviewed ? ` <em style="font-style:normal;font-size:9px;padding:1px 5px;border-radius:3px;background:rgba(245,158,11,0.22);color:#fcd34d;margin-left:4px;">Review &amp; ✓ Use</em>` : ""}</span><button type="button" class="btn-mini" data-tact="open-gallery" style="font-size:10px;padding:1px 7px;color:#38bdf8;border-color:rgba(56,189,248,0.4);">🔍 Open Gallery (${takes.length})</button>`;
       hdr.querySelector("span")?.addEventListener("click", () => openAnchorTakesGallery(aid));
       hdr.querySelector("[data-tact='open-gallery']")?.addEventListener("click", () => openAnchorTakesGallery(aid));
       box.appendChild(hdr);
@@ -460,6 +471,41 @@
       const ent = window.state?.charactersData?.[eid];
       const look = ent?.looks?.[lid];
       if (!eid || !lid || !ent || !look) return;
+
+      // Add "Pick Anchor Take" button + live-anchor vs pinned-take badges on reference thumbnails
+      const cropBtn = card.querySelector(`.btn-crop-clip[data-entity="${eid}"][data-look="${lid}"]`);
+      if (cropBtn && !cropBtn.parentElement?.querySelector(".btn-pick-anchor-take")) {
+        const pickBtn = document.createElement("button");
+        pickBtn.type = "button";
+        pickBtn.className = "btn-mini btn-pick-anchor-take";
+        pickBtn.title = "Attach a specific Stage 1 anchor take (immutable snapshot — won't change when anchor is regenerated)";
+        pickBtn.textContent = "🖼️ Pick Anchor Take";
+        pickBtn.addEventListener("click", () => openCharAnchorTakePickerModal(eid, lid));
+        cropBtn.parentElement.appendChild(pickBtn);
+      }
+      card.querySelectorAll(".char-ref-thumb-wrap[data-ref-path]").forEach((wrap, rIdx) => {
+        const rp = String(wrap.dataset.refPath || "").replace(/\\/g, "/");
+        if (/^work\/anchors\/[^/]+\.(?:jpe?g|png|webp)$/i.test(rp)) {
+          const pinBtn = document.createElement("button");
+          pinBtn.type = "button";
+          pinBtn.className = "btn-mini";
+          pinBtn.style.cssText = "width:100%;margin-top:3px;font-size:9.5px;padding:2px 4px;color:#fcd34d;border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.12);";
+          pinBtn.title = "Points to live anchor file — changing that anchor re-queues all scenes using this character! Click to pin to a specific immutable take.";
+          pinBtn.textContent = "⚠️ Live • 📌 Pin Take";
+          pinBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const aidMatch = window.extractAnchorId?.(rp) || "";
+            openCharAnchorTakePickerModal(eid, lid, { filterAid: aidMatch, replaceRefIdx: rIdx });
+          });
+          wrap.appendChild(pinBtn);
+        } else if (/^work\/anchors\/takes\/([A-Za-z0-9]+)\//i.test(rp)) {
+          const m = rp.match(/^work\/anchors\/takes\/([A-Za-z0-9]+)\//i);
+          const tagPill = document.createElement("div");
+          tagPill.style.cssText = "margin-top:3px;font-size:9px;text-align:center;color:#6ee7b7;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.35);border-radius:3px;padding:1px 3px;";
+          tagPill.textContent = `📌 ${(m?.[1] || "Anchor").toUpperCase()} Take`;
+          wrap.appendChild(tagPill);
+        }
+      });
 
       // Make existing reference thumbnails clickable to open in new tab
       card.querySelectorAll("img").forEach((img) => {
@@ -723,6 +769,53 @@
       setTimeout(enhanceCharactersDetailPane, 100);
     });
     enhanceCharactersDetailPane();
+  }
+
+  async function openCharAnchorTakePickerModal(eid, lid, opts = {}) {
+    if (!Object.keys(anchorTakesCache).length) await fetchAnchorTakes(window.state?.currentSlug);
+    const aidKeys = Object.keys(anchorTakesCache).filter((k) => (anchorTakesCache[k]?.takes || []).length > 0).sort();
+    if (!aidKeys.length) { window.showToast?.("No anchor takes in vault yet — generate an anchor first."); return; }
+    let selAid = (opts.filterAid || "").toUpperCase();
+    if (!selAid || !anchorTakesCache[selAid]?.takes?.length) selAid = aidKeys[0];
+    document.getElementById("charAnchorPickerModal")?.remove();
+    const ov = document.createElement("div");
+    ov.id = "charAnchorPickerModal"; ov.className = "anchor-gallery-overlay"; ov.style.display = "flex";
+    const esc = window.escapeHtml || ((x) => String(x || "")), slug = encodeURIComponent(window.state?.currentSlug || "");
+    const paint = () => {
+      const slot = anchorTakesCache[selAid] || { active_take_id: "", takes: [] }, takes = slot.takes || [];
+      ov.innerHTML = `<div class="anchor-gallery-modal" style="max-width:860px;" role="dialog" aria-label="Pick Anchor Take">
+        <div class="anchor-gallery-header">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;"><span style="font-size:14px;font-weight:700;color:#f8fafc;">📌 Pick Specific Anchor Take</span><select id="pickerAnchorSel" style="font-size:12px;padding:4px 8px;background:#0f172a;color:#38bdf8;border:1px solid #334155;border-radius:5px;"></select></div>
+          <button type="button" class="btn btn-sm" id="btnCloseCharAnchorPicker">✕ Close</button>
+        </div>
+        <div style="padding:8px 14px;font-size:11px;color:#94a3b8;border-bottom:1px solid #1e293b;">Linking a specific take locks this character ref to that exact image even if you later regenerate or switch the active scene anchor.</div>
+        <div class="anchor-gallery-grid" id="charAnchorPickerGrid"></div></div>`;
+      const sel = ov.querySelector("#pickerAnchorSel");
+      aidKeys.forEach((k) => sel.add(new Option(`${k} (${anchorTakesCache[k].takes.length} takes)`, k)));
+      sel.value = selAid; sel.onchange = () => { selAid = sel.value; paint(); };
+      ov.querySelector("#btnCloseCharAnchorPicker").onclick = () => ov.remove();
+      const grid = ov.querySelector("#charAnchorPickerGrid");
+      takes.forEach((t, idx) => {
+        const isAct = t.take_id === slot.active_take_id, c = document.createElement("div");
+        c.className = `anchor-gallery-card${isAct ? " is-active" : ""}`;
+        c.innerHTML = `<div class="anchor-gallery-imgwrap"><img src="/media/${slug}/anchor/${esc(t.rel_path)}?t=${t.created_at || ""}">${isAct ? `<span style="position:absolute;top:6px;right:6px;font-size:10px;padding:2px 6px;border-radius:4px;background:rgba(16,185,129,0.25);color:#6ee7b7;font-weight:700;">ACTIVE</span>` : ""}</div>
+          <div style="font-size:11px;color:#cbd5e1;display:flex;justify-content:space-between;"><span>Take #${idx + 1} • s${esc(t.seed)}</span><span>${esc(t.resolution || "")}</span></div>
+          <button type="button" class="btn btn-sm btn-primary" style="width:100%;font-size:11px;">${typeof opts.replaceRefIdx === "number" ? "📌 Pin to This Take" : "+ Use This Take"}</button>`;
+        c.querySelector("button").onclick = () => {
+          const look = window.state?.charactersData?.[eid]?.looks?.[lid];
+          if (!look) return;
+          look.image_refs = Array.isArray(look.image_refs) ? look.image_refs : [];
+          if (typeof opts.replaceRefIdx === "number" && opts.replaceRefIdx >= 0 && opts.replaceRefIdx < look.image_refs.length) look.image_refs[opts.replaceRefIdx] = t.rel_path;
+          else if (!look.image_refs.includes(t.rel_path)) look.image_refs.push(t.rel_path);
+          if (window.state?.projectData) window.state.projectData.characters = window.state.charactersData;
+          window.markProjectDirty?.(); window.recordHistorySnapshot?.(`Pin ${eid}.${lid} ref to ${t.take_id}`);
+          ov.remove(); window.renderCharactersTab?.(); window.showToast?.(`📌 Pinned character reference to [${selAid}] Take #${idx + 1} (s${t.seed})`);
+        };
+        grid.appendChild(c);
+      });
+    };
+    ov.addEventListener("click", (e) => { if (e.target === ov) ov.remove(); });
+    document.body.appendChild(ov); paint();
   }
 
   window.fetchAnchorTakes = fetchAnchorTakes;

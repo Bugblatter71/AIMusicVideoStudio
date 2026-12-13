@@ -563,6 +563,7 @@ class TestAutoCritiqueWake(unittest.TestCase):
                             time.sleep(0.05)
                         self.assertEqual(len(wakes), 1)
                         self.assertTrue(wakes[0].startswith("MVG_BATCH_QA_WAKE "))
+                        time.sleep(0.15)  # allow post-wake state persistence to close before Windows temp cleanup
             finally:
                 server._allow_agent_wake_in_tests = False
                 server._agent_wake_sender = None

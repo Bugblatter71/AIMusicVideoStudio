@@ -25,8 +25,10 @@ from .prompts import (
     compile_modular_scene_prompt,
     expand_variables,
     extract_anchor_id,
+    resolve_explicit_image_refs,
     resolve_marker_prompt,
     resolve_master_resolution,
+    resolve_ref2va_task_inputs,
     resolve_scene_negative_prompt,
     resolve_scene_refs,
     strip_dangling_ref_tags,
@@ -544,13 +546,11 @@ class ProjectContext:
         if out_wav.exists() and abs(out_wav.stat().st_size - expected_size) < 4000:
             if not meta.exists() or meta.read_text(encoding="utf-8").strip() == sig:
                 return
-        subprocess.run(
-            [
-                str(self.ffmpeg), "-y", "-ss", f"{start_s:.3f}", "-t", f"{dur_s:.3f}",
-                "-i", str(src_audio), "-vn", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(out_wav),
-            ],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+        from .remote_wgp_bridge import run_ffmpeg_atomic
+        run_ffmpeg_atomic([
+            str(self.ffmpeg), "-y", "-ss", f"{start_s:.3f}", "-t", f"{dur_s:.3f}",
+            "-i", str(src_audio), "-vn", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(out_wav),
+        ], out_wav)
         try: meta.write_text(sig, encoding="utf-8")
         except OSError: pass
 
@@ -559,13 +559,11 @@ class ProjectContext:
         expected_size = round(dur_s * 176400) + 44
         if out_wav.exists() and abs(out_wav.stat().st_size - expected_size) < 4000:
             return out_wav
-        subprocess.run(
-            [
-                str(self.ffmpeg), "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
-                "-t", f"{dur_s:.3f}", "-c:a", "pcm_s16le", str(out_wav),
-            ],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+        from .remote_wgp_bridge import run_ffmpeg_atomic
+        run_ffmpeg_atomic([
+            str(self.ffmpeg), "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+            "-t", f"{dur_s:.3f}", "-c:a", "pcm_s16le", str(out_wav),
+        ], out_wav)
         return out_wav
 
     def _find_stem_path(self, stem_key: str) -> Path | None:
@@ -610,7 +608,7 @@ class ProjectContext:
         cmd += ["-ss", f"{start_s:.3f}", "-t", f"{dur_s:.3f}", "-i", str(src_l)] if (src_l and Path(src_l).exists()) else ["-f", "lavfi", "-t", f"{dur_s:.3f}", "-i", "anullsrc=r=44100:cl=mono"]
         cmd += ["-ss", f"{start_s:.3f}", "-t", f"{dur_s:.3f}", "-i", str(src_r)] if (src_r and Path(src_r).exists()) else ["-f", "lavfi", "-t", f"{dur_s:.3f}", "-i", "anullsrc=r=44100:cl=mono"]
         cmd += ["-filter_complex", f"{l_filt};{r_filt};[l][r]amerge=inputs=2,pan=stereo|c0=c0|c1=c1[a]", "-map", "[a]", "-ar", "44100", "-c:a", "pcm_s16le", str(out_wav)]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        from .remote_wgp_bridge import run_ffmpeg_atomic; run_ffmpeg_atomic(cmd, out_wav)
         try: meta.write_text(sig, encoding="utf-8")
         except OSError: pass
         return out_wav
@@ -637,14 +635,12 @@ class ProjectContext:
             right_w = w - left_w
             row = (b"\x00" * left_w) + (b"\xff" * right_w)
             mask_pgm.write_bytes(header + (row * h))
-        subprocess.run(
-            [
-                str(self.ffmpeg), "-y", "-loop", "1", "-i", str(mask_pgm),
-                "-frames:v", str(frames), "-r", str(self.fps),
-                "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", str(mask_mp4),
-            ],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+        from .remote_wgp_bridge import run_ffmpeg_atomic
+        run_ffmpeg_atomic([
+            str(self.ffmpeg), "-y", "-loop", "1", "-i", str(mask_pgm),
+            "-frames:v", str(frames), "-r", str(self.fps),
+            "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", str(mask_mp4),
+        ], mask_mp4)
         return mask_mp4
 
     def resolve_scene_image_refs(self, sc: dict, prompt: str = "") -> list[Path]:
@@ -675,6 +671,11 @@ class ProjectContext:
 
         return [Path(p) for p in self.anchor_refs if Path(p).exists()]
 
+    def resolve_chunk_image_refs(self, sc: dict, ch: dict | None = None, prompt: str = "") -> list[Path]:
+        if isinstance(ch, dict) and "image_refs" in ch:
+            return [resolve_path(self.project_dir, p) for p in (ch.get("image_refs") or []) if p]
+        return self.resolve_scene_image_refs(sc, prompt)
+
     def make_video_task(
         self, output_filename: str, prompt: str, video_length: int, seed: int,
         image_start: Path, audio_path: Path, rspec: dict,
@@ -683,6 +684,7 @@ class ProjectContext:
         negative_prompt: str | None = None, sc: dict | None = None,
         pass_num: int | None = None, resolution: str | None = None,
         video_source: Path | None = None, overlap_frames: int | None = None,
+        ch: dict | None = None,
     ) -> dict:
         vshared = self.video_shared_cfg
         expanded = expand_variables(prompt, self.variables)
@@ -707,32 +709,20 @@ class ProjectContext:
             raw_apt = "AS"
 
         video_prompt_type = pass2_vpt if (video_guide and video_mask) else ""
-        resolved_refs: list[Path] = []
-        from .characters import compile_character_prompt, find_prompt_entities
-
-        has_at_tag = bool(re.search(r"@[a-zA-Z0-9_-]+", prompt))
-        if getattr(self, "tag_lookup", None) and (
-            has_at_tag
-            or (supports_refs and (find_prompt_entities(prompt, self.tag_lookup) or find_prompt_entities(expanded, self.tag_lookup)))
-        ):
-            compiled_prompt, resolved_refs = compile_character_prompt(
-                prompt, self.tag_lookup, supports_refs=supports_refs, fallback_refs=image_refs, has_end=has_end
-            )
-            if supports_refs:
-                adapted_prompt = compiled_prompt
-            else:
-                adapted_prompt = adapt_video_prompt(compiled_prompt, rspec.get("prompt_style", "h3"))
-            if resolved_refs:
-                if "I" not in video_prompt_type:
-                    video_prompt_type = (video_prompt_type + "I").strip()
-        elif supports_refs and image_refs:
-            resolved_refs, ref_map = resolve_scene_refs(expanded, image_refs)
-            if resolved_refs:
-                if "I" not in video_prompt_type:
-                    video_prompt_type = (video_prompt_type + "I").strip()
-                adapted_prompt = build_ref2va_prompt(expanded, ref_map)
-        else:
-            adapted_prompt = strip_dangling_ref_tags(adapted_prompt)
+        has_explicit_refs, explicit_refs = resolve_explicit_image_refs(self.project_dir, sc=sc, ch=ch, vshared=vshared)
+        adapted_prompt, resolved_refs, _ = resolve_ref2va_task_inputs(
+            prompt, expanded,
+            tag_lookup=getattr(self, "tag_lookup", None),
+            supports_refs=supports_refs,
+            fallback_refs=image_refs,
+            explicit_refs=explicit_refs,
+            has_explicit=has_explicit_refs,
+            has_end=has_end,
+            prompt_style=rspec.get("prompt_style", "h3"),
+            variables=self.variables,
+        )
+        if resolved_refs and "I" not in video_prompt_type:
+            video_prompt_type = (video_prompt_type + "I").strip()
 
         adapted_prompt = re.sub(r"[ \t]+\n", "\n", adapted_prompt)
         adapted_prompt = re.sub(r"\n{2,}", "\n", adapted_prompt).strip()
@@ -798,7 +788,7 @@ class ProjectContext:
             task["denoising_strength"] = rspec.get("denoising_strength", vshared.get("denoising_strength", 1.0))
             task["masking_strength"] = rspec.get("masking_strength", vshared.get("masking_strength", 1.0))
         if ltx_ref:
-            apply_ltx2_ref_mode(self, task, rspec=rspec, sc=sc, raw_prompt=prompt, image_start=image_start, image_refs=image_refs, has_end=has_end, video_guide=video_guide, video_mask=video_mask)
+            apply_ltx2_ref_mode(self, task, rspec=rspec, sc=sc, raw_prompt=prompt, image_start=image_start, image_refs=image_refs, has_end=has_end, video_guide=video_guide, video_mask=video_mask, ch=ch)
         if video_source is not None and Path(video_source).exists():
             from .seamless_chain import configure_continuation_task
             configure_continuation_task(task, Path(video_source), overlap_frames or int(task.get("sliding_window_overlap") or 18), has_end=has_end)

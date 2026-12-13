@@ -806,7 +806,8 @@
             liveAnchorJob = { state: "rendering", aid, label: `Generating ${obj.filename}: ${obj.status_text || obj.phase || "Working"}`, pct: obj.pct ?? 50 };
             renderBanner();
           } else if (s.startsWith("[QUEUE_DONE]") && /^A\d+/i.test(aid)) {
-            liveAnchorJob = { state: "completed", aid, label: `Generated ${obj.filename} (${obj.elapsed ?? ""}s)`, pct: 100 };
+            const actNote = obj.activated === false ? " — review in Takes Vault and click ✓ Use to activate" : "";
+            liveAnchorJob = { state: "completed", aid, label: `Generated ${obj.filename} (${obj.elapsed ?? ""}s)${actNote}`, pct: 100 };
             renderBanner();
             Promise.resolve(window.refreshProjectAssets?.(true)).then(() => renderAnchorStudio());
           } else if (s.startsWith("[QUEUE_FAIL]") && /^A\d+/i.test(aid)) {

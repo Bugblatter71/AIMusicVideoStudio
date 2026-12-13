@@ -183,6 +183,12 @@ def _merge_done_record(entries: list[dict], rec: dict, by_out: dict[str, list[di
                 if best_ex.get(k) in (None, ""):
                     best_ex[k] = v
             return True
+        if rec.get("take_id") and best_ex.get("take_id") == rec.get("take_id") and float(rec.get("completed_at") or 0.0) > float(best_ex.get("completed_at") or 0.0) + 1.0:
+            for k in ("completed_at", "elapsed", "reason", "take_number", "backend", "fal_endpoint", "resolution", "model_type", "chunk_count", "chunks_progress", "continue_from", "anchor_id", "duration"):
+                rv = rec.get(k)
+                if rv not in (None, ""):
+                    best_ex[k] = rv
+            changed = True
         for k in _FILL_KEYS:
             rv, ev = rec.get(k), best_ex.get(k)
             if (ev is None or ev == "" or (k == "model_type" and ev == "minimax_h3_fl2va_pruned_pdd" and rv and rv != ev)) and rv not in (None, ""):

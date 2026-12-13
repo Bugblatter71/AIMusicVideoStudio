@@ -462,12 +462,9 @@ def maybe_wake_after_batch(srv: Any, proj_dir_or_slug: Path | str, slug: str | N
             return {"woken": False, "reason": "unlinked"}
 
         try:
-            from server_critique import _has_local_queued_work, _vlm_busy, is_local_gpu_rendering
+            from .server_critique import _has_local_queued_work, _vlm_busy, is_local_gpu_rendering
         except ImportError:
-            try:
-                from work.ui.server_critique import _has_local_queued_work, _vlm_busy, is_local_gpu_rendering
-            except ImportError:
-                from ui.server_critique import _has_local_queued_work, _vlm_busy, is_local_gpu_rendering
+            from server_critique import _has_local_queued_work, _vlm_busy, is_local_gpu_rendering
 
         if (
             getattr(srv, "queue_worker_active", False)

@@ -24,8 +24,8 @@ for _alias in ("server", "work.ui.server", "ui.server"):
 
 WORKSPACE_ROOT = Path(__file__).resolve().parent.parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-PROJECTS_DIR = WORKSPACE_ROOT / "projects"
-BACKUP_DIR = WORKSPACE_ROOT / "backup"
+PROJECTS_DIR = Path(os.environ["MVG_PROJECTS_DIR"]).resolve() if os.environ.get("MVG_PROJECTS_DIR") else (WORKSPACE_ROOT / "projects")
+BACKUP_DIR = Path(os.environ["MVG_BACKUP_DIR"]).resolve() if os.environ.get("MVG_BACKUP_DIR") else (WORKSPACE_ROOT / "backup")
 RUNNER_SCRIPT = WORKSPACE_ROOT / "work" / "run_overnight_v3.py"
 PROFILES_FILE = WORKSPACE_ROOT / "model_profiles.json"
 TEMPLATE_FILE = WORKSPACE_ROOT / "project_template.json"
@@ -119,15 +119,22 @@ stitch_progress = None
 stitch_pending = False
 last_backup_times: dict[str, float] = {}
 dummy_render_mode: bool = bool(os.environ.get("DUMMY_RENDER", "0") in ("1", "true", "yes"))
-enabled_engines: dict[str, bool] = {"local": True, "fal": False, "minimax": False}
-max_parallel: dict[str, int] = {"local": 1, "fal": 1, "minimax": 1}
-engine_slots: dict[str, dict] = {b: {} for b in ("local", "fal", "minimax")}
+enabled_engines: dict[str, bool] = {"local": True, "remote_wgp": False, "fal": False, "minimax": False}
+max_parallel: dict[str, int] = {"local": 1, "remote_wgp": 1, "fal": 1, "minimax": 1}
+engine_slots: dict[str, dict] = {b: {} for b in ("local", "remote_wgp", "fal", "minimax")}
 engine_workers: dict[str, dict] = {
     b: {"running": False, "draining": False, "active_process": None, "active_count": 0, "max_parallel": 1, "filename": None, "output_filename": None, "scene_id": None, "target_arg": None, "started_at": None, "worker_id": 0, "stop_requested": False, "project": None}
-    for b in ("local", "fal", "minimax")
+    for b in ("local", "remote_wgp", "fal", "minimax")
 }
 queue_file_lock = threading.RLock()
 local_adhoc_busy = False
+render_daemon_url: str = ""
+render_daemon_token: str = ""
+use_local_wgp_daemon: bool = False
+ui_server_port: int = 7860
+_ui_restart_requested: bool = False
+_ui_shutdown_cb = None
+_remote_compute_queue_fn = None
 
 
 def broadcast_log(line: str, project_slug: str | None = None):
@@ -340,16 +347,33 @@ __all__ = [
 
 
 if __name__ == "__main__":
+    _boot_started_at = time.time()
     if repair_stale_local_config:
         try:
             repair_stale_local_config(WORKSPACE_ROOT)
         except Exception:
             pass
     port = 7860
-    open_browser = "--open-browser" in sys.argv[1:]
-    for i, a in enumerate(sys.argv[1:]):
-        if a in ("--port", "-p") and i + 1 < len(sys.argv[1:]):
-            port = int(sys.argv[1:][i + 1])
-    if "--dummy" in sys.argv[1:]:
+    render_port = 7861
+    argv_tail = sys.argv[1:]
+    open_browser = "--open-browser" in argv_tail
+    no_render_daemon = "--no-render-daemon" in argv_tail
+    for i, a in enumerate(argv_tail):
+        if a in ("--port", "-p") and i + 1 < len(argv_tail):
+            port = int(argv_tail[i + 1])
+        elif a == "--render-port" and i + 1 < len(argv_tail):
+            render_port = int(argv_tail[i + 1])
+    if "--dummy" in argv_tail:
         dummy_render_mode = True
+    if not no_render_daemon:
+        try:
+            from work.ui import render_client
+        except ImportError:
+            import render_client
+        try:
+            render_client.ensure_render_daemon_running(sys.modules[__name__], port=render_port)
+        except Exception as _rd_exc:
+            print(f"[Studio UI Warning] Detached Render Daemon unavailable ({_rd_exc}); using in-process mode.", file=sys.stderr)
     run_server(port, open_browser=open_browser)
+    if _ui_restart_requested and os.environ.get("MVG_UI_WRAPPER") == "1":
+        sys.exit(42)

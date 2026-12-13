@@ -8,72 +8,25 @@ import threading
 import time
 from pathlib import Path
 
+_IO_SYMS = (
+    "ENGINES", "ENGINE_LABELS", "MAX_PARALLEL_BOUNDS", "clamp_parallel", "clean_task_stem",
+    "cleanup_after_kill", "collect_active_rendering_map", "count_eligible_items",
+    "dedupe_rendering_queue_items", "effective_item_backend", "emit_process_line",
+    "execute_slot_task_with_oom_retry", "extract_backend_overrides", "is_fresh_render_status",
+    "is_status_valid_for_slot", "mark_task_completed_status", "mark_task_failed_status",
+    "read_task_failure_summary", "_jobs_dirs", "_q_file", "norm_engine", "pick_next_eligible_item",
+    "read_project_engine_statuses", "read_project_task_statuses", "read_queue_json_locked",
+    "reset_session_blocks_for_items", "save_persisted_max_parallel", "terminate_proc",
+    "write_queue_json_locked", "write_starting_slot_status",
+)
 try:
-    from .server_engine_io import (
-        ENGINES,
-        ENGINE_LABELS,
-        MAX_PARALLEL_BOUNDS,
-        clamp_parallel,
-        clean_task_stem,
-        cleanup_after_kill,
-        collect_active_rendering_map,
-        count_eligible_items, dedupe_rendering_queue_items, effective_item_backend,
-        emit_process_line,
-        execute_slot_task_with_oom_retry,
-        extract_backend_overrides,
-        is_fresh_render_status,
-        is_status_valid_for_slot,
-        mark_task_completed_status,
-        mark_task_failed_status,
-        read_task_failure_summary,
-        _jobs_dirs,
-        _q_file,
-        norm_engine,
-        pick_next_eligible_item,
-        read_project_engine_statuses,
-        read_project_task_statuses,
-        read_queue_json_locked,
-        reset_session_blocks_for_items,
-        resolve_srv_obj as _resolve_srv_obj,
-        save_persisted_max_parallel,
-        set_queue_item_backend_override as _set_queue_item_backend_override_io,
-        terminate_proc,
-        write_queue_json_locked,
-        write_starting_slot_status,
-    )
+    from . import server_engine_io as _io
 except ImportError:
-    from server_engine_io import (  # type: ignore
-        ENGINES,
-        ENGINE_LABELS,
-        MAX_PARALLEL_BOUNDS,
-        clamp_parallel,
-        clean_task_stem,
-        cleanup_after_kill,
-        collect_active_rendering_map,
-        count_eligible_items, dedupe_rendering_queue_items, effective_item_backend,
-        emit_process_line,
-        execute_slot_task_with_oom_retry,
-        extract_backend_overrides,
-        is_fresh_render_status,
-        is_status_valid_for_slot,
-        mark_task_completed_status,
-        mark_task_failed_status,
-        read_task_failure_summary,
-        _jobs_dirs,
-        _q_file,
-        norm_engine,
-        pick_next_eligible_item,
-        read_project_engine_statuses,
-        read_project_task_statuses,
-        read_queue_json_locked,
-        reset_session_blocks_for_items,
-        resolve_srv_obj as _resolve_srv_obj,
-        save_persisted_max_parallel,
-        set_queue_item_backend_override as _set_queue_item_backend_override_io,
-        terminate_proc,
-        write_queue_json_locked,
-        write_starting_slot_status,
-    )
+    import server_engine_io as _io  # type: ignore
+for _sym in _IO_SYMS:
+    globals()[_sym] = getattr(_io, _sym)
+_resolve_srv_obj = _io.resolve_srv_obj
+_set_queue_item_backend_override_io = _io.set_queue_item_backend_override
 try: from .server_queue_history import record_done_items, resolve_completion_meta
 except ImportError:
     try: from work.ui.server_queue_history import record_done_items, resolve_completion_meta
@@ -82,6 +35,30 @@ try: from .server_critique import schedule_idle_vlm_drain, schedule_post_render_
 except ImportError:
     try: from work.ui.server_critique import schedule_idle_vlm_drain, schedule_post_render_critique
     except ImportError: from server_critique import schedule_idle_vlm_drain, schedule_post_render_critique
+
+
+def _mark_session_failed_engine(srv, backend: str, code: int | None = None) -> None:
+    if code is not None:
+        srv._session_failed_code = code
+    fe = getattr(srv, "_session_failed_engines", None)
+    if not isinstance(fe, set):
+        fe = set()
+        srv._session_failed_engines = fe
+    fe.add(backend)
+
+
+def _apply_enabled_engines_locked(srv, enabled_map: dict | None) -> None:
+    if not isinstance(enabled_map, dict):
+        return
+    failed_ref = getattr(srv, "_session_failed_engines", None)
+    for b in ENGINES:
+        if b in enabled_map:
+            val = bool(enabled_map[b])
+            srv.enabled_engines[b] = val
+            if val:
+                srv.engine_workers[b]["stop_requested"] = False
+                if isinstance(failed_ref, set):
+                    failed_ref.discard(b)
 
 
 def ensure_engine_state(srv) -> None:
@@ -161,6 +138,13 @@ def _any_slots_running(srv) -> bool:
 
 def get_multi_engine_render_status(srv=None) -> dict:
     srv = _resolve_srv_obj(srv)
+    if getattr(srv, "render_daemon_url", ""):
+        try:
+            rem = _ui_mod("render_client").get_status(srv)
+            if isinstance(rem, dict):
+                return rem
+        except Exception:
+            pass
     ensure_engine_state(srv)
     with srv.render_lock:
         for b in ENGINES:
@@ -186,27 +170,27 @@ def get_multi_engine_render_status(srv=None) -> dict:
     per_files = read_project_engine_statuses(srv, curr_proj)
     per_tasks = read_project_task_statuses(srv, curr_proj)
     leg_eng = srv.read_project_engine_status(curr_proj)
-    if leg_eng and (leg_eng.get("state") not in ("rendering", "cancelling") or not is_fresh_render_status(leg_eng)):
+    if leg_eng and (leg_eng.get("state") not in ("rendering", "cancelling") or not is_fresh_render_status(leg_eng, srv=srv)):
         leg_eng = None
-    if not per_files.get("local") and not any(v and v.get("state") == "rendering" and is_fresh_render_status(v) for v in per_files.values()) and not leg_eng and srv.PROJECTS_DIR.is_dir():
+    if not per_files.get("local") and not any(v and v.get("state") == "rendering" and is_fresh_render_status(v, srv=srv) for v in per_files.values()) and not leg_eng and srv.PROJECTS_DIR.is_dir():
         for d in srv.PROJECTS_DIR.iterdir():
             if not d.is_dir():
                 continue
             cands = read_project_engine_statuses(srv, d.name)
-            if any(v and v.get("state") == "rendering" and is_fresh_render_status(v) for v in cands.values()):
+            if any(v and v.get("state") == "rendering" and is_fresh_render_status(v, srv=srv) for v in cands.values()):
                 curr_proj, per_files = d.name, cands
                 per_tasks = read_project_task_statuses(srv, curr_proj)
                 leg_eng = srv.read_project_engine_status(curr_proj)
-                if leg_eng and (leg_eng.get("state") not in ("rendering", "cancelling") or not is_fresh_render_status(leg_eng)):
+                if leg_eng and (leg_eng.get("state") not in ("rendering", "cancelling") or not is_fresh_render_status(leg_eng, srv=srv)):
                     leg_eng = None
                 break
 
     engines_view: dict[str, dict] = {}
     any_file_rendering = False
-    chosen_eng = leg_eng if isinstance(leg_eng, dict) else None
+    chosen_eng = None
     for b in ENGINES:
         active_list, w_sum, f_st = slots_copy[b], workers_copy[b], per_files.get(b)
-        file_ren = bool(isinstance(f_st, dict) and f_st.get("state") == "rendering" and is_fresh_render_status(f_st))
+        file_ren = bool(isinstance(f_st, dict) and f_st.get("state") == "rendering" and is_fresh_render_status(f_st, srv=srv))
         active_tasks: list[dict] = []
         for slot in active_list:
             fn = str(slot.get("filename") or "")
@@ -216,7 +200,7 @@ def get_multi_engine_render_status(srv=None) -> dict:
             if not is_status_valid_for_slot(t_st, slot_ts, out_stem):
                 t_st = f_st if is_status_valid_for_slot(f_st, slot_ts, out_stem) else None
             if t_st is None and fn:
-                t_st = {"state": "rendering", "backend": b, "filename": fn, "output_filename": out_stem, "phase": "starting", "raw_phase": "Initializing engine...", "status_text": "Initializing engine...", "pct": 0.0 if b == "local" else None, "started_at": slot_ts}
+                t_st = {"state": "rendering", "backend": b, "filename": fn, "output_filename": out_stem, "phase": "starting", "raw_phase": "Initializing engine...", "status_text": "Initializing engine...", "pct": 0.0 if b in ("local", "remote_wgp") else None, "started_at": slot_ts}
             active_tasks.append({"slot_id": slot.get("slot_id"), "backend": b, "filename": fn, "output_filename": out_stem, "started_at": slot_ts or (t_st.get("started_at") if isinstance(t_st, dict) else None), "draining": bool(slot.get("draining")), "engine_status": t_st})
         if not active_tasks and (w_sum.get("running") or (file_ren and not st["queue_worker_active"])):
             fn = str(w_sum.get("filename") or (f_st.get("filename") if file_ren else "") or "")
@@ -230,7 +214,7 @@ def get_multi_engine_render_status(srv=None) -> dict:
         if is_ren:
             any_file_rendering = True
             lead_st = active_tasks[0].get("engine_status")
-            if isinstance(lead_st, dict) and (chosen_eng is None or chosen_eng.get("state") != "rendering"):
+            if isinstance(lead_st, dict) and chosen_eng is None:
                 chosen_eng = lead_st
         lead_task = active_tasks[0] if active_tasks else {}
         engines_view[b] = {
@@ -239,11 +223,14 @@ def get_multi_engine_render_status(srv=None) -> dict:
             "filename": lead_task.get("filename"), "started_at": lead_task.get("started_at"),
             "engine_status": lead_task.get("engine_status") if is_ren else (None if st.get("running") else f_st),
             "active_tasks": active_tasks,
+            **({"remote_health": _ui_mod("server_remote_wgp").get_status_remote_health(refresh_async=True)} if b == "remote_wgp" else {}),
         }
 
+    if chosen_eng is None and isinstance(leg_eng, dict):
+        chosen_eng = leg_eng
     st["current_project"] = curr_proj
     st["engine_status"] = chosen_eng
-    if any_file_rendering or (isinstance(chosen_eng, dict) and chosen_eng.get("state") == "rendering" and is_fresh_render_status(chosen_eng)):
+    if any_file_rendering or (isinstance(chosen_eng, dict) and chosen_eng.get("state") == "rendering" and is_fresh_render_status(chosen_eng, srv=srv)):
         st["running"] = True
     st["enabled_engines"] = enabled_copy
     st["max_parallel"] = max_p_copy
@@ -256,6 +243,13 @@ def get_multi_engine_render_status(srv=None) -> dict:
 
 def active_rendering_map(srv, slug: str, legacy_eng: dict | None = None) -> tuple[bool, dict[str, dict]]:
     """Returns (is_any_engine_active, {filename_or_stem: engine_status_dict}) across all active tasks for `slug`."""
+    if getattr(srv, "render_daemon_url", ""):
+        try:
+            rem = _ui_mod("render_client").get_active_rendering_map(srv, slug)
+            if rem is not None:
+                return rem
+        except Exception:
+            pass
     ensure_engine_state(srv)
     per_eng = read_project_engine_statuses(srv, slug)
     per_tasks = read_project_task_statuses(srv, slug)
@@ -342,47 +336,12 @@ def kill_engine_render(srv, target_slug: str | None = None, backend: str | None 
     if target_stem and target_b and not any(st == target_stem for _, st in killed_stems):
         killed_stems.append((target_b, target_stem))
 
-    live_procs = [p for p in procs_to_kill if p.poll() is None]
-    cancel_files: list[Path] = []
-    if active_proj and live_procs:
-        for jdir in _jobs_dirs(srv.PROJECTS_DIR / active_proj):
-            if not jdir.is_dir():
-                continue
-            names: list[str] = []
-            if target_stem and target_b:
-                names.append(f"cancel_request_{target_b}__{target_stem}.json")
-            else:
-                names.extend([f"cancel_request_{b}.json" for b in targets] + [f"cancel_request_{b}__{s}.json" for b, s in killed_stems])
-                if target_b is None:
-                    names.append("cancel_request.json")
-            for nm in dict.fromkeys(names):
-                cf = jdir / nm
-                try:
-                    cf.write_text(json.dumps({"requested_at": time.time(), "reason": "STOPPED BY USER", "backend": target_b or "all"}), encoding="utf-8")
-                    cancel_files.append(cf)
-                except Exception:
-                    pass
-
-    if procs_to_kill:
-        lbl = f"{ENGINE_LABELS[target_b]} ({target_stem})" if (target_b and target_stem) else (ENGINE_LABELS[target_b] if target_b else "all active")
-        srv.broadcast_log(f"[Studio UI] Requesting graceful {lbl} stop & terminating process tree...")
-        if cancel_files:
-            dl = time.time() + 1.5
-            while time.time() < dl and any(p.poll() is None for p in procs_to_kill):
-                time.sleep(0.05)
-        for p in procs_to_kill:
-            terminate_proc(srv, p)
-        for cf in cancel_files:
-            try:
-                if cf.exists():
-                    cf.unlink()
-            except Exception:
-                pass
+    _ui_mod("server_workers").terminate_killed_render_processes(srv, procs_to_kill, active_proj, targets, target_b, target_stem, killed_stems)
 
     with srv.render_lock:
         still_running = _any_slots_running(srv)
         if target_b and not target_stem and still_running:
-            srv.enabled_engines[target_b] = False
+            _mark_session_failed_engine(srv, target_b)
         if not still_running or (target_b is None and not target_stem):
             srv.queue_worker_active = False
             srv.render_status["running"] = False
@@ -452,10 +411,15 @@ def _coordinator_maybe_finish(srv, project_slug: str, session_id: int, config_pa
     if _wake_ready_engines(srv, project_slug, session_id, config_path, read_queue_json_locked(srv, queue_file), enabled_now, failed_engs):
         return
 
-    if rendered_any:
+    cur_rseq = int(getattr(srv, "_render_stitch_seq", 0))
+    already_stitched = cur_rseq > 0 and int(getattr(srv, "_last_stitched_render_seq", 0)) >= cur_rseq
+    if rendered_any and not already_stitched:
         srv.broadcast_log("[Studio UI Queue] All enabled queued passes completed! Restitching master video...")
+        srv._pending_stitch_trigger = "completed queue"
         ok_stitch = bool(srv.run_stitch_worker(config_path, project_slug))
         srv.broadcast_log("[Studio UI Queue] Queue finished. Master video updated." if ok_stitch else "[Studio UI Queue] Queue finished, but master restitch failed (see logs above).")
+    elif rendered_any and already_stitched:
+        srv.broadcast_log("[Studio UI Queue] All enabled queued passes completed (master video already up to date).")
 
     with srv.render_lock:
         if srv.current_worker_id != session_id or not getattr(srv, "queue_worker_active", False):
@@ -533,6 +497,8 @@ def _spawn_engine_slot(srv, project_slug: str, backend: str, session_id: int, co
                 if eng_failed or slot_abort or local_busy:
                     break
 
+                if b == "remote_wgp" and not _ui_mod("server_remote_wgp").pre_claim_remote_wgp_check(srv):
+                    break
                 next_idx = next_task = None
                 with srv.queue_file_lock:
                     items = read_queue_json_locked(srv, queue_file)
@@ -545,7 +511,7 @@ def _spawn_engine_slot(srv, project_slug: str, backend: str, session_id: int, co
                     target_arg = next_task.get("target_arg") or srv.derive_target_arg(out_fn) or next_task.get("scene_id")
                     next_task["target_arg"] = target_arg
                     next_task["scene_id"] = next_task.get("scene_id") or srv.derive_scene_id(out_fn)
-                    items[next_idx]["status"] = "rendering"
+                    items[next_idx]["status"] = "rendering"; items[next_idx]["active_backend"] = b
                     dedupe_rendering_queue_items(items, keep_stem=out_fn)
                     if hasattr(srv, "normalize_queue_units"):
                         try: srv.normalize_queue_units(items, srv)
@@ -566,8 +532,10 @@ def _spawn_engine_slot(srv, project_slug: str, backend: str, session_id: int, co
                 write_starting_slot_status(proj_dir, b, out_fn, slot["started_at"], reason=str(next_task.get("reason") or ""), model=str(next_task.get("model_type") or ""), frames=int(next_task.get("video_length") or next_task.get("frames") or 0), resolution=str(next_task.get("resolution") or ""))
                 t0 = time.time()
                 cmd_args = [config_path, "--anchors-only", target_arg, "--no-stitch", "--no-queue-sync"] if is_anchor else [config_path, target_arg, "--skip-anchors", "--no-stitch", "--no-queue-sync"]
-                if ovr in ENGINES:
-                    cmd_args.extend(["--backend", ovr])
+                if is_anchor and next_task.get("auto_activate"):
+                    cmd_args.append("--activate-anchors")
+                eff_cli_b = "remote_wgp" if b == "remote_wgp" else (ovr if ovr in ENGINES else "")
+                if eff_cli_b: cmd_args.extend(["--backend", eff_cli_b])
                 code = execute_slot_task_with_oom_retry(srv, _call_execute, cmd_args, project_slug, b, slot_id, out_fn, proj_dir, session_id, slot, my_slot_id, next_task.get("scene_id"))
 
                 t_elapsed = round(time.time() - t0, 1)
@@ -578,18 +546,19 @@ def _spawn_engine_slot(srv, project_slug: str, backend: str, session_id: int, co
                 with srv.queue_file_lock:
                     cur_items = read_queue_json_locked(srv, queue_file) or items
                     done_tid = None
+                    fail_err = ""
                     for it in cur_items:
                         if it.get("output_filename") == out_fn:
                             if code == 0:
                                 comp_meta = resolve_completion_meta(proj_dir, out_fn, t0, t_done, t_elapsed)
                                 done_tid = comp_meta.get("take_id")
                                 it.update({"status": "completed", "needs_render": False, "reason": "COMPLETED", **comp_meta})
-                                it.pop("user_skipped_hash", None); it.pop("error", None)
+                                it.pop("user_skipped_hash", None); it.pop("error", None); it.pop("active_backend", None)
                                 try: record_done_items(srv, proj_dir, [it], only_completed=True)
                                 except Exception: pass
                             else:
                                 fail_reason, fail_err = read_task_failure_summary(proj_dir, b, out_fn, code)
-                                it.update({"status": "failed", "reason": fail_reason, "error": fail_err})
+                                it.update({"status": "failed", "reason": fail_reason, "error": fail_err}); it.pop("active_backend", None)
                             break
                     if code == 0 and ("_Pass1_Left" in out_fn or next_task.get("pass") == 1):
                         sid = next_task.get("scene_id") or srv.derive_scene_id(out_fn)
@@ -602,12 +571,18 @@ def _spawn_engine_slot(srv, project_slug: str, backend: str, session_id: int, co
                                 cascaded.append(it)
                         if cascaded:
                             reset_session_blocks_for_items(srv, cascaded, clear_failed=False)
+                    elif code == 0 and not is_anchor and "_Pass1_Left" not in out_fn and next_task.get("pass") != 1:
+                        sid_done = str(next_task.get("scene_id") or srv.derive_scene_id(out_fn) or "").strip().upper()
+                        cascaded_cf = _ui_mod("server_chain").cascade_continue_from_dependents(cur_items, sid_done)
+                        if cascaded_cf:
+                            reset_session_blocks_for_items(srv, cascaded_cf, clear_failed=False)
                     if hasattr(srv, "normalize_queue_units"):
                         try: srv.normalize_queue_units(cur_items, srv)
                         except Exception: pass
                     write_queue_json_locked(srv, queue_file, cur_items)
 
                 if code == 0:
+                    if b == "remote_wgp": _ui_mod("server_remote_wgp").note_remote_loaded_model(str(next_task.get("model_type") or ""))
                     mark_task_completed_status(proj_dir, b, out_fn, t_elapsed)
                     with srv.render_lock:
                         if slot["worker_id"] == my_slot_id:
@@ -626,13 +601,25 @@ def _spawn_engine_slot(srv, project_slug: str, backend: str, session_id: int, co
                         except Exception: pass
                     wake_enabled_engine_workers(srv, project_slug)
                     if not is_anchor and "_Pass1_Left" not in out_fn:
-                        _schedule_stitch(srv, config_path, project_slug); schedule_post_render_critique(srv, config_path, project_slug, out_fn, scene_id=next_task.get("scene_id"), take_id=done_tid, backend=b)
+                        if not _ui_mod("server_workers").is_scene_chunk_chain_in_progress(proj_dir, out_fn, next_task.get("scene_id")):
+                            with srv.render_lock:
+                                srv._render_stitch_seq = int(getattr(srv, "_render_stitch_seq", 0)) + 1
+                                srv._pending_stitch_trigger = next_task.get("filename") or f"{out_fn}.mp4"
+                            _schedule_stitch(srv, config_path, project_slug)
+                        schedule_post_render_critique(srv, config_path, project_slug, out_fn, scene_id=next_task.get("scene_id"), take_id=done_tid, backend=b)
                 else:
+                    fail_payload = json.dumps({"idx": next_task.get("idx"), "filename": next_task.get("filename") or f"{out_fn}.mp4", "backend": b, "error": fail_err})
+                    if b == "remote_wgp":
+                        fo_ok, fo_pause = _ui_mod("server_remote_wgp").handle_remote_slot_failure(srv, proj_dir, queue_file, out_fn, next_task, code, project_slug, wake_enabled_engine_workers)
+                        if fo_ok:
+                            if not fo_pause: continue
+                            break
+                        srv.broadcast_log(f"[QUEUE_FAIL] {fail_payload}", project_slug=project_slug)
+                        if not fo_pause: continue
+                    else:
+                        srv.broadcast_log(f"[QUEUE_FAIL] {fail_payload}", project_slug=project_slug)
                     with srv.render_lock:
-                        srv._session_failed_code = code
-                        fe = getattr(srv, "_session_failed_engines", None)
-                        if not isinstance(fe, set): srv._session_failed_engines = set()
-                        srv._session_failed_engines.add(b)
+                        _mark_session_failed_engine(srv, b, code=code)
                     mark_task_failed_status(srv, proj_dir, b, out_fn, code)
                     srv.broadcast_log(f"[Studio UI Error] [{ENGINE_LABELS[b]}] Render failed for {out_fn} (exit code {code}). Engine paused.")
                     break
@@ -720,16 +707,7 @@ def run_multi_engine_queue_worker(srv, project_slug: str, force_restart: bool = 
     with srv.render_lock:
         if srv.active_process is not None and srv.active_process.poll() is not None:
             srv.active_process = None
-        failed_ref = getattr(srv, "_session_failed_engines", None)
-        if isinstance(enabled_engines, dict):
-            for b in ENGINES:
-                if b in enabled_engines:
-                    val = bool(enabled_engines[b])
-                    srv.enabled_engines[b] = val
-                    if val:
-                        srv.engine_workers[b]["stop_requested"] = False
-                        if isinstance(failed_ref, set):
-                            failed_ref.discard(b)
+        _apply_enabled_engines_locked(srv, enabled_engines)
         if isinstance(max_parallel, dict):
             for b in ENGINES:
                 if b in max_parallel:
@@ -766,7 +744,7 @@ def run_multi_engine_queue_worker(srv, project_slug: str, force_restart: bool = 
         srv._session_rendered_any = False
         srv._session_failed_code = 0
         srv._session_failed_engines = set()
-        srv._session_completed_hashes = set()
+        srv._session_completed_hashes = set(); srv._remote_wgp_excluded_stems = set()
         for b in ENGINES:
             srv.engine_workers[b]["stop_requested"] = False
         enabled_copy = dict(srv.enabled_engines)
@@ -785,6 +763,11 @@ def run_multi_engine_queue_worker(srv, project_slug: str, force_restart: bool = 
     items = read_queue_json_locked(srv, q_file)
     if not items:
         items = srv.compute_fast_project_queue(project_slug)
+    if enabled_copy.get("remote_wgp") and not getattr(srv, "dummy_render_mode", False):
+        try:
+            _ui_mod("server_remote_wgp").ensure_recent_remote_health(timeout_s=1.5)
+        except Exception:
+            pass
     srv.broadcast_log("[Studio UI Queue] Multi-engine parallel queue started.")
     any_started = False
     with srv.render_lock:
@@ -806,17 +789,8 @@ def run_multi_engine_queue_worker(srv, project_slug: str, force_restart: bool = 
 
 def set_enabled_engines(srv, slug: str | None, enabled_map: dict | None = None, max_parallel: dict | None = None) -> dict:
     ensure_engine_state(srv)
-    failed_ref = getattr(srv, "_session_failed_engines", None)
     with srv.render_lock:
-        if isinstance(enabled_map, dict):
-            for b in ENGINES:
-                if b in enabled_map:
-                    val = bool(enabled_map[b])
-                    srv.enabled_engines[b] = val
-                    if val:
-                        srv.engine_workers[b]["stop_requested"] = False
-                        if isinstance(failed_ref, set):
-                            failed_ref.discard(b)
+        _apply_enabled_engines_locked(srv, enabled_map)
         if isinstance(max_parallel, dict):
             for b in ENGINES:
                 if b in max_parallel:

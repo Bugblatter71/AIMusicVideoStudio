@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import os
 import re
 import shutil
 import subprocess
@@ -31,27 +32,23 @@ except ImportError:
         handle_scene_split_post_purge = purge_deleted_scene_artifacts = save_project_json_with_purge = None
 
 try:
+    from . import process_ctl, render_actions, render_client
+    from .server_chain import handle_chain_get, handle_chain_post
+    from .server_critique import attach_critique_badges, get_vlm_queue_items, handle_critique_get, handle_critique_post, maybe_kick_idle_vlm_drain
+    from .server_agent_wake import handle_agent_wake_get, handle_agent_wake_post
+    from .server_fal import handle_fal_get, handle_fal_post, patch_models_payload
+    from .server_remote_wgp import handle_remote_wgp_get, handle_remote_wgp_post
+    from .server_engine_io import ENGINES, count_eligible_items, load_persisted_max_parallel, norm_engine, parse_valid_engine, requeue_failed_items, reset_session_blocks_for_items
+    from .server_security import maybe_send_cfg_mtime_header, read_json_dict, resolve_config_in_project_safe, resolve_project_dir_safe, track_request_cfg_mtime
+except ImportError:
+    import process_ctl, render_actions, render_client  # type: ignore
     from server_chain import handle_chain_get, handle_chain_post
     from server_critique import attach_critique_badges, get_vlm_queue_items, handle_critique_get, handle_critique_post, maybe_kick_idle_vlm_drain
     from server_agent_wake import handle_agent_wake_get, handle_agent_wake_post
     from server_fal import handle_fal_get, handle_fal_post, patch_models_payload
-    from server_engine_io import load_persisted_max_parallel, norm_engine, parse_valid_engine, requeue_failed_items, reset_session_blocks_for_items
+    from server_remote_wgp import handle_remote_wgp_get, handle_remote_wgp_post
+    from server_engine_io import ENGINES, count_eligible_items, load_persisted_max_parallel, norm_engine, parse_valid_engine, requeue_failed_items, reset_session_blocks_for_items
     from server_security import maybe_send_cfg_mtime_header, read_json_dict, resolve_config_in_project_safe, resolve_project_dir_safe, track_request_cfg_mtime
-except ImportError:
-    try:
-        from work.ui.server_chain import handle_chain_get, handle_chain_post
-        from work.ui.server_critique import attach_critique_badges, get_vlm_queue_items, handle_critique_get, handle_critique_post, maybe_kick_idle_vlm_drain
-        from work.ui.server_agent_wake import handle_agent_wake_get, handle_agent_wake_post
-        from work.ui.server_fal import handle_fal_get, handle_fal_post, patch_models_payload
-        from work.ui.server_engine_io import load_persisted_max_parallel, norm_engine, parse_valid_engine, requeue_failed_items, reset_session_blocks_for_items
-        from work.ui.server_security import maybe_send_cfg_mtime_header, read_json_dict, resolve_config_in_project_safe, resolve_project_dir_safe, track_request_cfg_mtime
-    except ImportError:
-        from ui.server_chain import handle_chain_get, handle_chain_post
-        from ui.server_critique import attach_critique_badges, get_vlm_queue_items, handle_critique_get, handle_critique_post, maybe_kick_idle_vlm_drain
-        from ui.server_agent_wake import handle_agent_wake_get, handle_agent_wake_post
-        from ui.server_fal import handle_fal_get, handle_fal_post, patch_models_payload
-        from ui.server_engine_io import load_persisted_max_parallel, norm_engine, parse_valid_engine, requeue_failed_items, reset_session_blocks_for_items
-        from ui.server_security import maybe_send_cfg_mtime_header, read_json_dict, resolve_config_in_project_safe, resolve_project_dir_safe, track_request_cfg_mtime
 
 
 def _srv():
@@ -116,6 +113,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
+        if render_client.maybe_handle_get(self, srv, path):
+            return
         if path == "/api/projects": self.handle_list_projects(); return
         if path.startswith("/api/project/") and path.endswith("/queue"):
             self.handle_get_project_queue(unquote(path[len("/api/project/"): -len("/queue")].strip("/"))); return
@@ -138,6 +137,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/settings/dummy_mode": self.send_json({"success": True, "dummy_render": getattr(srv, "dummy_render_mode", False)}); return
         if handle_agent_wake_get and handle_agent_wake_get(self, srv, path, parsed): return
         if handle_fal_get and handle_fal_get(self, path, parsed): return
+        if handle_remote_wgp_get and handle_remote_wgp_get(self, path, parsed): return
         for pfx, act in (("/api/takes/", "get_takes"), ("/api/checkpoints/", "get_checkpoints"), ("/api/vault/stats/", "get_vault_stats")):
             if path.startswith(pfx):
                 if handle_takes_api: handle_takes_api(self, act, path=path)
@@ -161,6 +161,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             self.send_error_json(json_err, status=HTTPStatus.BAD_REQUEST)
             return
         track_request_cfg_mtime(self, srv, path, body)
+        if render_client.maybe_handle_post(self, srv, path, body):
+            return
 
         # Create new project
         if path == "/api/projects/new":
@@ -208,8 +210,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         # Takes & Checkpoints & fal.ai Actions
         if handle_agent_wake_post and handle_agent_wake_post(self, srv, path, body):
             return
-        if handle_fal_post and handle_fal_post(self, path, body):
-            return
+        if handle_fal_post and handle_fal_post(self, path, body): return
+        if handle_remote_wgp_post and handle_remote_wgp_post(self, path, body): return
         if handle_critique_post and handle_critique_post(self, srv, path, body, _require_project):
             return
         if path == "/api/takes/import":
@@ -224,160 +226,23 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/queue/move":
-            slug, item_id, direction = (body or {}).get("slug"), (body or {}).get("id"), (body or {}).get("direction", "up")
-            if not slug or not item_id:
-                self.send_error_json("slug and id are required"); return
-            if not _require_project(self, srv, slug, need_cfg=False)[0]: return
-            try: q = srv.move_in_project_queue(slug, item_id, direction); self.send_json({"success": True, "slug": slug, "queue": q, "done_queue": srv.get_done_queue_history(srv, slug, q)})
-            except Exception as e: self.send_error_json(str(e))
-            return
-
+            render_actions.handle_queue_move_action(self, srv, body, _require_project); return
         if path == "/api/queue/reorder":
-            slug, item_id, target_id = (body or {}).get("slug"), (body or {}).get("id") or (body or {}).get("item_id"), (body or {}).get("target_id")
-            position, order = (body or {}).get("position", "before"), (body or {}).get("order")
-            if not slug or (not order and (not item_id or not target_id)):
-                self.send_error_json("slug and (order or (id and target_id)) are required"); return
-            if not _require_project(self, srv, slug, need_cfg=False)[0]: return
-            try: q = srv.reorder_in_project_queue(slug, item_id=item_id, target_id=target_id, position=position, order=order); self.send_json({"success": True, "slug": slug, "queue": q, "done_queue": srv.get_done_queue_history(srv, slug, q)})
-            except Exception as e: self.send_error_json(str(e))
-            return
-
+            render_actions.handle_queue_reorder_action(self, srv, body, _require_project); return
         if path == "/api/queue/remove":
-            slug, item_id = (body or {}).get("slug"), (body or {}).get("id")
-            if not slug or not item_id:
-                self.send_error_json("slug and id are required"); return
-            if not _require_project(self, srv, slug, need_cfg=False)[0]: return
-            try: q = srv.remove_from_project_queue(slug, item_id); self.send_json({"success": True, "slug": slug, "queue": q, "done_queue": srv.get_done_queue_history(srv, slug, q)})
-            except Exception as e: self.send_error_json(str(e))
-            return
-
+            render_actions.handle_queue_remove_action(self, srv, body, _require_project); return
         if path == "/api/queue/enqueue":
-            slug, item_id = (body or {}).get("slug"), (body or {}).get("id")
-            if not slug or not item_id:
-                self.send_error_json("slug and id are required"); return
-            if not _require_project(self, srv, slug, need_cfg=False)[0]: return
-            try:
-                items = srv.enqueue_in_project_queue(slug, item_id)
-                srv.run_queue_worker(slug, force_restart=False)
-                self.send_json({"success": True, "slug": slug, "queue": items, "done_queue": srv.get_done_queue_history(srv, slug, items)})
-            except RuntimeError as e: self.send_error_json(str(e), status=HTTPStatus.CONFLICT)
-            except Exception as e: self.send_error_json(str(e))
-            return
-
+            render_actions.handle_queue_enqueue_action(self, srv, body, _require_project); return
         if path == "/api/queue/enqueue_all":
-            slug = (body or {}).get("slug")
-            if not slug:
-                self.send_error_json("slug is required"); return
-            p_dir, _ = _require_project(self, srv, slug, need_cfg=False)
-            if not p_dir: return
-            c_f = resolve_config_in_project_safe(p_dir)
-            if c_f and getattr(srv, "ProjectContext", None):
-                try:
-                    from pipeline.stage1_anchors import collect_missing_scene_anchors
-                    from pipeline.anchor_takes import prepare_targeted_anchor_queue_items
-                    miss_a = collect_missing_scene_anchors(srv.ProjectContext(c_f))
-                    if miss_a: prepare_targeted_anchor_queue_items(srv, slug, miss_a, is_worker_running=True)
-                except Exception: pass
-            queue = srv.compute_fast_project_queue(slug, force_recheck=True)
-            reset_session_blocks_for_items(srv, [x for x in (queue or []) if x.get("status") == "queued" and x.get("needs_render")], clear_failed=True)
-            try: srv.run_queue_worker(slug, force_restart=False)
-            except RuntimeError as e: self.send_error_json(str(e), status=HTTPStatus.CONFLICT); return
-            self.send_json({"success": True, "slug": slug, "queue": queue, "done_queue": srv.get_done_queue_history(srv, slug, queue)})
-            return
-
+            render_actions.handle_queue_enqueue_all_action(self, srv, body, _require_project); return
         if path == "/api/queue/clear":
-            slug = (body or {}).get("slug")
-            if not slug:
-                self.send_error_json("slug is required"); return
-            if not _require_project(self, srv, slug, need_cfg=False)[0]: return
-            try: q = srv.clear_project_queue(slug); self.send_json({"success": True, "slug": slug, "queue": q, "done_queue": srv.get_done_queue_history(srv, slug, q)})
-            except Exception as e: self.send_error_json(str(e))
-            return
-
+            render_actions.handle_queue_clear_action(self, srv, body, _require_project); return
         if path == "/api/stitch":
-            slug = (body or {}).get("slug")
-            if not slug: self.send_error_json("Project slug is required"); return
-            proj_dir, cfg_file = _require_project(self, srv, slug)
-            if not proj_dir: return
-            threading.Thread(target=srv.run_stitch_worker, args=(str(cfg_file), slug), daemon=True).start()
-            self.send_json({"success": True, "message": "Master video restitching started immediately."})
-            return
-
+            render_actions.handle_stitch_action(self, srv, body, _require_project); return
         if path == "/api/render/start":
-            slug, args = (body or {}).get("slug"), (body or {}).get("args", [])
-            if not slug: self.send_error_json("Project slug is required"); return
-            proj_dir, config_file = _require_project(self, srv, slug)
-            if not proj_dir: return
-            if args == ["stitch"]:
-                threading.Thread(target=srv.run_stitch_worker, args=(str(config_file), slug), daemon=True).start()
-                self.send_json({"success": True, "queued": False, "args": args}); return
-            is_anchor_req = bool(args and any(str(a).strip().lower() in ("--anchors-only", "anchors-only", "anchors") for a in args))
-            queue_file = resolve_queue_file(proj_dir, for_write=True) if resolve_queue_file else (proj_dir / "work" / "jobs" / "v3_queue.json")
-            if not queue_file.is_file(): srv.compute_fast_project_queue(slug)
-            raw_en, raw_mp = (body or {}).get("enabled_engines"), (body or {}).get("max_parallel")
-            enabled_map = max_par_map = None
-            if raw_en is not None:
-                if not isinstance(raw_en, dict): self.send_error_json("enabled_engines must be an object"); return
-                enabled_map = {}
-                for k, v in raw_en.items():
-                    bk = parse_valid_engine(str(k))
-                    if bk is None: self.send_error_json(f"Unsupported engine '{k}'"); return
-                    enabled_map[bk] = bool(v)
-            if raw_mp is not None:
-                if not isinstance(raw_mp, dict): self.send_error_json("max_parallel must be an object"); return
-                max_par_map = {}
-                for k, v in raw_mp.items():
-                    bk = parse_valid_engine(str(k))
-                    if bk is None: self.send_error_json(f"Unsupported engine '{k}'"); return
-                    max_par_map[bk] = v
-            if isinstance(enabled_map, dict):
-                with srv.render_lock:
-                    for b, v in enabled_map.items(): srv.enabled_engines[b] = v
-            with srv.render_lock:
-                if (getattr(srv, "queue_worker_active", False) or (srv.active_process is not None and srv.active_process.poll() is None)) and srv.render_status.get("current_project") not in (None, slug):
-                    self.send_error_json(f"Another project ('{srv.render_status.get('current_project')}') is already rendering", status=HTTPStatus.CONFLICT); return
-            if is_anchor_req:
-                try:
-                    from pipeline.anchor_takes import prepare_targeted_anchor_queue_items
-                except ImportError:
-                    from work.pipeline.anchor_takes import prepare_targeted_anchor_queue_items
-                queued_ancs = prepare_targeted_anchor_queue_items(srv, slug, list(args))
-                if not queued_ancs:
-                    self.send_json({"success": True, "queued": False, "args": args, "message": "All requested anchors are already up-to-date."}); return
-            elif args:
-                target_sid = str(args[0]).strip().upper()
-                try: srv.prepare_targeted_queue_items(slug, target_sid)
-                except Exception as e: srv.broadcast_log(f"[Studio UI Error] Failed preparing queue for scene {target_sid}: {e}")
-            else:
-                try:
-                    requeue_failed_items(srv, slug, enabled_map)
-                    items = srv.compute_fast_project_queue(slug, force_recheck=False)
-                    queued_now = [x for x in items if x.get("status") == "queued" and x.get("needs_render") and (not isinstance(enabled_map, dict) or enabled_map.get(norm_engine(x.get("backend_override") or x.get("backend") or "local"), True))]
-                    if not queued_now:
-                        srv.broadcast_log("[Studio UI Queue] No pending passes for selected engines.")
-                        self.send_json({"success": True, "queued": False, "message": "No pending passes for selected engines."}); return
-                    reset_session_blocks_for_items(srv, queued_now, clear_failed=True)
-                except Exception as e: srv.broadcast_log(f"[Studio UI Error] Failed preparing render queue: {e}")
-            try:
-                srv.run_queue_worker(slug, force_restart=False, enabled_engines=enabled_map, max_parallel=max_par_map) if (enabled_map is not None or max_par_map is not None) else srv.run_queue_worker(slug, force_restart=False)
-            except RuntimeError as e:
-                self.send_error_json(str(e), status=HTTPStatus.CONFLICT); return
-            self.send_json({"success": True, "queued": True, "message": f"Queue running (target: {args or 'all pending'})."})
-            return
-
+            render_actions.handle_render_start_action(self, srv, body, _require_project); return
         if path == "/api/render/stop":
-            stop_slug = (body or {}).get("slug") if isinstance(body, dict) else None
-            stop_b = (body or {}).get("backend") if isinstance(body, dict) else None
-            stop_fn = (body or {}).get("filename") if isinstance(body, dict) else None
-            if stop_slug and not _require_project(self, srv, str(stop_slug), need_cfg=False)[0]: return
-            parsed_b = None
-            if stop_b is not None and str(stop_b).strip():
-                parsed_b = parse_valid_engine(str(stop_b))
-                if parsed_b is None:
-                    self.send_error_json(f"Unsupported engine '{stop_b}'"); return
-            srv.kill_active_render(target_slug=stop_slug, backend=parsed_b, filename=stop_fn) if (parsed_b or stop_fn) else srv.kill_active_render(target_slug=stop_slug)
-            self.send_json({"success": True, "stopped": True})
-            return
+            render_actions.handle_render_stop_action(self, srv, body, _require_project); return
 
         # Split Scene Endpoint
         if path == "/api/scene/split" or (path.startswith("/api/project/") and path.endswith("/scene/split")):
@@ -545,10 +410,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 purged_ids = save_project_json_with_purge(srv, proj_dir, target_json, slug, body, qs_put) if save_project_json_with_purge else []
                 queue = None
                 try:
-                    queue = srv.compute_fast_project_queue(slug, force_recheck=False)
-                    if getattr(srv, "queue_worker_active", False):
-                        reset_session_blocks_for_items(srv, [x for x in (queue or []) if x.get("status") == "queued" and x.get("needs_render")], clear_failed=False)
-                        srv.wake_enabled_engine_workers(srv, slug)
+                    if render_client.is_enabled(srv):
+                        queue = render_client.compute_queue(srv, slug, force_recheck=False, wake_if_active=True)
+                    else:
+                        queue = srv.compute_fast_project_queue(slug, force_recheck=False)
+                        if getattr(srv, "queue_worker_active", False):
+                            reset_session_blocks_for_items(srv, [x for x in (queue or []) if x.get("status") == "queued" and x.get("needs_render")], clear_failed=False)
+                            srv.wake_enabled_engine_workers(srv, slug)
                 except Exception:
                     pass
                 saved_mt = round(target_json.stat().st_mtime, 6) if target_json.is_file() else None
@@ -723,75 +591,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         self.send_json(data)
 
     def handle_sse_stream(self):
-        srv = _srv()
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-        self.send_header("Connection", "keep-alive")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.end_headers()
-
-        # Send existing log history first
-        with srv.render_lock:
-            existing = list(srv.log_history)
-            seq_slugs = dict(getattr(srv, "log_seq_slugs", {}))
-            run_floor = int(getattr(srv, "_run_log_seq_floor", 0) or 0)
-            is_running = srv.render_status["running"] or getattr(srv, "queue_worker_active", False)
-            exit_code = srv.render_status["exit_code"]
-
-        last_seen_seq = 0
-        for seq, line in existing:
-            last_seen_seq = seq
-            if (seq <= run_floor and any(tok in line for tok in ("[QUEUE_ACTIVE]", "[QUEUE_PROGRESS]", "[QUEUE_DONE]", "[QUEUE_FAIL]", "[QUEUE_CANCEL]", "[QUEUE_SKIP]"))) or any(tok in line for tok in ("[ANCHORS_UPDATED]", "[MASTER_UPDATED]", "[MASTER_LOCKED]", "[MASTER_ERROR]", "[MASTER_STITCH_", "[UPSCALE_DONE]", "[REPAIR_LIPSYNC_DONE]", "[CRITIQUE_UPDATED]", "[CRITIQUE_VLM_START]", "[AGENT_WAKE_STATE]")):
-                continue
-            ev_slug = seq_slugs.get(seq)
-            payload = json.dumps({"text": line, "done": False, **({"slug": ev_slug} if ev_slug else {})})
-            self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
-        self.wfile.flush()
-
-        has_sent_done = not is_running and exit_code is not None
-        ping_timer = 0.0
-
-        # Stream new lines until client disconnects
-        while True:
-            try:
-                time.sleep(0.15)
-                ping_timer += 0.15
-                with srv.render_lock:
-                    is_running = srv.render_status["running"] or getattr(srv, "queue_worker_active", False)
-                    exit_code = srv.render_status["exit_code"]
-                    # If log_history was cleared or reset behind us
-                    if srv.log_history and srv.log_history[-1][0] < last_seen_seq:
-                        last_seen_seq = 0
-                    new_items = [(s, l, getattr(srv, "log_seq_slugs", {}).get(s)) for s, l in srv.log_history if s > last_seen_seq]
-
-                if new_items:
-                    for seq, line, ev_slug in new_items:
-                        payload = json.dumps({"text": line, "done": False, **({"slug": ev_slug} if ev_slug else {})})
-                        self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
-                        last_seen_seq = seq
-                    self.wfile.flush()
-
-                if is_running:
-                    has_sent_done = False
-                elif exit_code is not None and not has_sent_done:
-                    has_sent_done = True
-                    payload = json.dumps({
-                        "text": f"[Status] Process stopped (Exit code {exit_code})",
-                        "done": True,
-                        "exit_code": exit_code,
-                    })
-                    self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
-                    self.wfile.flush()
-
-                # Send periodic keep-alive ping comment
-                if ping_timer >= 15.0:
-                    ping_timer = 0.0
-                    self.wfile.write(b": ping\n\n")
-                    self.wfile.flush()
-
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                break
+        since_raw = self.headers.get("Last-Event-ID") or "0"
+        try:
+            since_seq = max(0, int(since_raw or 0))
+        except (TypeError, ValueError):
+            since_seq = 0
+        render_actions.stream_sse_events(self, _srv(), since_seq=since_seq)
 
     def handle_media_stream(self, subpath: str):
         try:
@@ -819,6 +624,19 @@ def run_server(port: int = 7860, open_browser: bool = False):
     srv = _srv()
     host = "127.0.0.1"
     httpd = ThreadingHTTPServer((host, port), StudioRequestHandler)
+    httpd.daemon_threads = True
+    srv.ui_server_port = int(port)
+    srv._ui_shutdown_cb = httpd.shutdown
+    srv._ui_restart_requested = False
+    ws = Path(getattr(srv, "WORKSPACE_ROOT", Path.cwd())).resolve()
+    process_ctl.write_service_record("ui_server", {
+        "role": "ui_server",
+        "pid": os.getpid(),
+        "host": host,
+        "port": int(port),
+        "url": f"http://{host}:{port}",
+        "started_at": round(time.time(), 3),
+    }, ws)
     if open_browser:
         import webbrowser
         threading.Thread(target=webbrowser.open, args=(f"http://{host}:{port}",), daemon=True).start()
@@ -826,6 +644,8 @@ def run_server(port: int = 7860, open_browser: bool = False):
     print(f"  Music Video Generation Studio - UI Server")
     print("=" * 76)
     print(f"  URL        : http://{host}:{port}")
+    if getattr(srv, "render_daemon_url", ""):
+        print(f"  RenderSvc  : {srv.render_daemon_url} (detached)")
     print(f"  Projects   : {srv.PROJECTS_DIR}")
     print(f"  Profiles   : {srv.PROFILES_FILE}")
     print(f"  Root       : {srv.WORKSPACE_ROOT}")
@@ -837,3 +657,9 @@ def run_server(port: int = 7860, open_browser: bool = False):
         print("\nShutting down server...")
     finally:
         httpd.server_close()
+        process_ctl.clear_service_record("ui_server", expected_pid=os.getpid(), workspace_root=ws)
+        if getattr(srv, "_ui_restart_requested", False) and os.environ.get("MVG_UI_WRAPPER") != "1":
+            try:
+                render_client.spawn_ui_replacement(srv)
+            except Exception:
+                pass

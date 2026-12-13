@@ -17,7 +17,7 @@ from pathlib import Path
 
 from .media_utils import _file_sha256, resolve_ffmpeg_path, resolve_path
 from .project_paths import resolve_project_dirs
-from .prompts import build_ref2va_prompt, resolve_scene_refs, strip_dangling_ref_tags
+from .prompts import build_ref2va_prompt, remap_ref_tags_to_pictures, resolve_scene_refs, strip_dangling_ref_tags
 
 DEFAULT_MARCUS_TRAITS = "the exact 30-year-old Black male singer"
 DEFAULT_MARCUS_STUDIO_DESC = (
@@ -337,6 +337,7 @@ def compile_character_prompt(
     supports_refs: bool,
     fallback_refs: list[Path] | None = None,
     has_end: bool = False,
+    extra_refs: list[Path] | None = None,
 ) -> tuple[str, list[Path]]:
     """
     Compiles prompt for video renderers:
@@ -371,7 +372,11 @@ def compile_character_prompt(
 
     # 2. Multimodal Mode (supports_refs is True)
     if not matched:
-        # Fall back to legacy <image1> positional resolution if no @tags were used
+        # Use explicit scene/chunk refs unconditionally if attached, or legacy <image1> positional resolution
+        if extra_refs:
+            resolved, ref_map = resolve_scene_refs(prompt, extra_refs, include_untagged=True)
+            if resolved:
+                return build_ref2va_prompt(prompt, ref_map, include_untagged=True), resolved
         if fallback_refs:
             resolved, ref_map = resolve_scene_refs(prompt, fallback_refs)
             if resolved:
@@ -381,20 +386,37 @@ def compile_character_prompt(
     # Allocate image references (max 9 images total across all subjects)
     allocated_paths: list[Path] = []
     path_to_pic: dict[str, int] = {}
+    path_to_canon: dict[str, int] = {}
     entity_pics: dict[tuple[str, str], list[int]] = {}
+
+    def _alloc_pic(raw_p: Path | str, require_exists: bool = False) -> tuple[int | None, bool]:
+        ep = Path(raw_p)
+        if require_exists and not ep.exists():
+            return None, False
+        p_str = str(raw_p)
+        try: c_key = str(ep.resolve()).lower()
+        except OSError: c_key = p_str.lower()
+        if p_str in path_to_pic or c_key in path_to_canon:
+            return path_to_pic.get(p_str, path_to_canon.get(c_key, 2)), False
+        if len(allocated_paths) >= 9:
+            return None, False
+        pic_n = len(allocated_paths) + 2
+        allocated_paths.append(ep if require_exists else raw_p)
+        path_to_pic[p_str] = path_to_canon[c_key] = pic_n
+        return pic_n, True
 
     for entry in matched:
         key = (entry["entity_id"], entry["look_id"])
-        entity_pics[key] = []
-        for p in entry.get("image_refs", []):
-            p_str = str(p)
-            if p_str in path_to_pic:
-                entity_pics[key].append(path_to_pic[p_str])
-            elif len(allocated_paths) < 9:
-                pic_num = len(allocated_paths) + 2
-                allocated_paths.append(p)
-                path_to_pic[p_str] = pic_num
-                entity_pics[key].append(pic_num)
+        entity_pics[key] = [n for p in entry.get("image_refs", []) for n, _ in (_alloc_pic(p, False),) if n is not None]
+
+    extra_pic_nums: list[int] = []
+    explicit_img_map: dict[int, int] = {}
+    for idx_r, raw_ep in enumerate(extra_refs or (), 1):
+        pic_n, added_new = _alloc_pic(raw_ep, require_exists=True)
+        if pic_n is not None:
+            explicit_img_map[idx_r] = pic_n
+            if added_new:
+                extra_pic_nums.append(pic_n)
 
     # Parse existing prompt structure
     lines = [l.strip() for l in norm_prompt.splitlines() if l.strip()]
@@ -469,6 +491,8 @@ def compile_character_prompt(
         desc_text,
         flags=re.IGNORECASE,
     )
+    if explicit_img_map:
+        narrative_body = remap_ref_tags_to_pictures(narrative_body, explicit_img_map)
     narrative_body = strip_dangling_ref_tags(narrative_body)
 
     # Ensure narrative starts cleanly with [Shot 1]
@@ -485,34 +509,25 @@ def compile_character_prompt(
     retention_lines: list[str] = []
 
     for i, entry in enumerate(matched):
-        s_idx = i + 1
-        key = (entry["entity_id"], entry["look_id"])
+        s_idx, key = i + 1, (entry["entity_id"], entry["look_id"])
         pics = entity_pics.get(key, [])
         pics_str = " and ".join(f"<Picture {p}>" for p in sorted(pics)) if pics else "<Picture 1>"
-
         kind_low = str(entry.get("kind") or "character").strip().lower()
         label = entry["description"] or entry["physical_traits"] or entry["name"]
         if kind_low == "character":
-            subj_defs.append(
-                f"<Subject {s_idx}> is {entry['physical_traits'] or label} from {pics_str}, preserving facial identity, skin tone, eyes, and hair."
-            )
-            retention_lines.append(
-                f"<Subject {s_idx}> (appears in [Shot 1]): attribute_transfer - facial features and hair follow {pics_str}; lighting and scene integration follow <Picture 1>."
-            )
+            subj_defs.append(f"<Subject {s_idx}> is {entry['physical_traits'] or label} from {pics_str}, preserving facial identity, skin tone, eyes, and hair.")
+            retention_lines.append(f"<Subject {s_idx}> (appears in [Shot 1]): attribute_transfer - facial features and hair follow {pics_str}; lighting and scene integration follow <Picture 1>.")
         elif kind_low == "ensemble":
-            subj_defs.append(
-                f"<Subject {s_idx}> is {label} from {pics_str}, preserving instrument details, attire, and group staging."
-            )
-            retention_lines.append(
-                f"<Subject {s_idx}> (appears in [Shot 1]): subject_appearance_reference - visual appearance and instruments follow {pics_str}."
-            )
+            subj_defs.append(f"<Subject {s_idx}> is {label} from {pics_str}, preserving instrument details, attire, and group staging.")
+            retention_lines.append(f"<Subject {s_idx}> (appears in [Shot 1]): subject_appearance_reference - visual appearance and instruments follow {pics_str}.")
         else:
-            subj_defs.append(
-                f"<Subject {s_idx}> is {label} from {pics_str}, preserving architectural and object geometry, materials, and visual details."
-            )
-            retention_lines.append(
-                f"<Subject {s_idx}> (appears in [Shot 1]): subject_appearance_reference - visual structure, materials, and silhouette follow {pics_str}."
-            )
+            subj_defs.append(f"<Subject {s_idx}> is {label} from {pics_str}, preserving architectural and object geometry, materials, and visual details.")
+            retention_lines.append(f"<Subject {s_idx}> (appears in [Shot 1]): subject_appearance_reference - visual structure, materials, and silhouette follow {pics_str}.")
+
+    if extra_pic_nums:
+        ex_idx, ex_pics = len(matched) + 1, " and ".join(f"<Picture {p}>" for p in sorted(extra_pic_nums))
+        subj_defs.append(f"<Subject {ex_idx}> is the additional scene, prop, or styling reference shown in {ex_pics}, preserving distinctive visual details and appearance.")
+        retention_lines.append(f"<Subject {ex_idx}> (referenced in [Shot 1]): scene_reference - key environment, styling, and subject details follow {ex_pics}; composition and shot flow integrate smoothly from <Picture 1>.")
 
     has_camera_motion = bool(CAMERA_MOTION_REGEX.search(desc_text)) or len(matched) > 2
     if has_camera_motion:
@@ -734,79 +749,84 @@ def handle_characters_api(handler, action: str, slug: str | None = None, body: d
             return
         proj_dir = srv.PROJECTS_DIR / slug
         if not proj_dir.is_dir():
-            handler.send_error_json("Project not found", status=HTTPStatus.NOT_FOUND)
-            return
+            handler.send_error_json("Project not found", status=HTTPStatus.NOT_FOUND); return
         jsons = sorted(proj_dir.glob("*.json"))
         if not jsons:
-            handler.send_error_json("Project JSON not found", status=HTTPStatus.NOT_FOUND)
-            return
-        try:
-            data = json.loads(jsons[-1].read_text(encoding="utf-8"))
-            res = get_project_characters_payload(proj_dir, data, slug)
-            handler.send_json(res)
-        except Exception as e:
-            handler.send_error_json(str(e))
+            handler.send_error_json("Project JSON not found", status=HTTPStatus.NOT_FOUND); return
+        try: handler.send_json(get_project_characters_payload(proj_dir, json.loads(jsons[-1].read_text(encoding="utf-8")), slug))
+        except Exception as e: handler.send_error_json(str(e))
         return
 
     b = body or {}
     s = slug or b.get("slug")
     if not s:
-        handler.send_error_json("slug is required", status=HTTPStatus.BAD_REQUEST)
-        return
+        handler.send_error_json("slug is required", status=HTTPStatus.BAD_REQUEST); return
     proj_dir = srv.PROJECTS_DIR / s
     if not proj_dir.is_dir():
-        handler.send_error_json("Project not found", status=HTTPStatus.NOT_FOUND)
-        return
+        handler.send_error_json("Project not found", status=HTTPStatus.NOT_FOUND); return
 
     if action in ("mask-info", "mask-detect", "mask-extract", "mask-save", "mask-toggle", "isolate-ai"):
         from .char_masking import handle_char_masking_api
-        handle_char_masking_api(handler, action, proj_dir, s, b)
-        return
+        handle_char_masking_api(handler, action, proj_dir, s, b); return
 
     if action == "save":
         chars = b.get("characters")
-        if chars is None:
-            handler.send_error_json("characters payload required")
-            return
         jsons = sorted(proj_dir.glob("*.json"))
-        if not jsons:
-            handler.send_error_json("Project JSON not found", status=HTTPStatus.NOT_FOUND)
-            return
-        try:
-            res = save_project_characters(proj_dir, jsons[-1], chars)
-            handler.send_json(res)
-        except Exception as e:
-            handler.send_error_json(str(e))
-
+        if chars is None or not jsons:
+            handler.send_error_json("characters payload or project JSON missing"); return
+        try: handler.send_json(save_project_characters(proj_dir, jsons[-1], chars))
+        except Exception as e: handler.send_error_json(str(e))
     elif action == "upload-image":
         data_url = b.get("data_url", "")
         if not data_url:
-            handler.send_error_json("data_url is required")
-            return
+            handler.send_error_json("data_url is required"); return
         try:
-            raw_b64 = data_url.split(",", 1)[1] if "," in data_url else data_url
-            raw_bytes = base64.b64decode(raw_b64)
-            rel_path = save_uploaded_reference_image(
-                proj_dir, b.get("entity_id", "character"), b.get("look_id", "look"), b.get("filename", "ref.jpg"), raw_bytes
-            )
+            raw_bytes = base64.b64decode(data_url.split(",", 1)[1] if "," in data_url else data_url)
+            rel_path = save_uploaded_reference_image(proj_dir, b.get("entity_id", "character"), b.get("look_id", "look"), b.get("filename", "ref.jpg"), raw_bytes)
             handler.send_json({"success": True, "rel_path": rel_path})
-        except Exception as e:
-            handler.send_error_json(str(e))
-
+        except Exception as e: handler.send_error_json(str(e))
     elif action == "crop-from-clip":
         clip_name = b.get("clip_name")
         if not clip_name:
-            handler.send_error_json("clip_name is required")
-            return
+            handler.send_error_json("clip_name is required"); return
         try:
-            ts = float(b.get("timestamp", 0.0))
-            eid = b.get("entity_id", "character")
-            fn = f"{Path(clip_name).stem}_frame_{int(ts * 1000)}.jpg"
-            out_rel = f"references/{eid}/{fn}"
-            res = crop_reference_from_clip(proj_dir, clip_name, ts, b.get("crop_box"), out_rel)
-            handler.send_json({"success": True, "rel_path": res})
-        except Exception as e:
-            handler.send_error_json(str(e))
+            ts, eid = float(b.get("timestamp", 0.0)), b.get("entity_id", "character")
+            out_rel = f"references/{eid}/{Path(clip_name).stem}_frame_{int(ts * 1000)}.jpg"
+            handler.send_json({"success": True, "rel_path": crop_reference_from_clip(proj_dir, clip_name, ts, b.get("crop_box"), out_rel)})
+        except Exception as e: handler.send_error_json(str(e))
     else:
         handler.send_error_json(f"Unknown characters action: {action}", status=HTTPStatus.NOT_FOUND)
+
+
+def preserve_char_refs_for_deleted_takes(proj_dir: Path, config_data: dict, targets: list[dict]) -> bool:
+    """Copies any about-to-be-deleted anchor take still used in characters[*].looks[*].image_refs to references/<eid>/."""
+    chars = config_data.get("characters")
+    rel_set = {str(t.get("rel_path") or "").replace("\\", "/") for t in (targets or ()) if isinstance(t, dict) and t.get("rel_path")}
+    if not isinstance(chars, dict) or not rel_set:
+        return False
+    changed = False
+    for eid, ent in chars.items():
+        if not isinstance(ent, dict):
+            continue
+        dest_map: dict[str, str] = {}
+        def _mig(raw_p: str) -> str:
+            nonlocal changed
+            norm = str(raw_p or "").replace("\\", "/")
+            if norm not in rel_set: return raw_p
+            if norm in dest_map: changed = True; return dest_map[norm]
+            src = (proj_dir / norm).resolve()
+            if not src.is_file(): return raw_p
+            ref_dir = proj_dir / "references" / eid
+            ref_dir.mkdir(parents=True, exist_ok=True)
+            dst = ref_dir / src.name
+            if dst.exists() and _file_sha256(dst) != _file_sha256(src):
+                dst = ref_dir / f"{src.stem}_{_file_sha256(src)[:8]}{src.suffix}"
+            if not dst.exists(): shutil.copy2(src, dst)
+            dest_map[norm] = f"references/{eid}/{dst.name}"; changed = True
+            return dest_map[norm]
+        if ent.get("avatar"): ent["avatar"] = _mig(ent["avatar"])
+        for look in (ent.get("looks") or {}).values():
+            if isinstance(look, dict) and isinstance(look.get("image_refs"), list):
+                look["image_refs"] = [_mig(p) for p in look["image_refs"]]
+    return changed
 

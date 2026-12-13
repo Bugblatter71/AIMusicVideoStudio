@@ -45,6 +45,19 @@ class SessionRouter(LazyWgpSession):
         super().__init__(ctx)
         self._fal_session = None
         self._minimax_session = None
+        self._remote_wgp_session = None
+        self._local_daemon_session = None
+
+    def get_local_daemon(self):
+        if self._local_daemon_session is None:
+            from .remote_wgp_bridge import LocalDaemonWgpSession
+            self._local_daemon_session = LocalDaemonWgpSession(self.ctx)
+        return self._local_daemon_session
+
+    def get(self):
+        if os.environ.get("LOCAL_WGP_URL", "").strip():
+            return self.get_local_daemon()
+        return super().get()
 
     def get_fal(self):
         if self._fal_session is None:
@@ -60,12 +73,20 @@ class SessionRouter(LazyWgpSession):
             self._minimax_session = MiniMaxSession(self.ctx)
         return self._minimax_session
 
+    def get_remote_wgp(self):
+        if self._remote_wgp_session is None:
+            from .remote_wgp_bridge import RemoteWgpSession
+            self._remote_wgp_session = RemoteWgpSession(self.ctx)
+        return self._remote_wgp_session
+
     def get_for_backend(self, backend: str = "local"):
         b = str(backend or "").strip().lower()
         if b in ("fal", "fal.ai", "cloud"):
             return self.get_fal()
         if b in ("minimax", "minimax_api", "hailuo", "platform.minimax.io"):
             return self.get_minimax()
+        if b in ("remote_wgp", "remote", "remote_gpu"):
+            return self.get_remote_wgp()
         return self.get()
 
     def get_for_task(self, task_cfg: dict | None = None):
@@ -73,7 +94,7 @@ class SessionRouter(LazyWgpSession):
         return self.get_for_backend(str(b))
 
     def close(self):
-        for s in (self._fal_session, self._minimax_session):
+        for s in (self._fal_session, self._minimax_session, self._remote_wgp_session, self._local_daemon_session):
             if s is not None:
                 try:
                     s.close()
@@ -81,6 +102,8 @@ class SessionRouter(LazyWgpSession):
                     pass
         self._fal_session = None
         self._minimax_session = None
+        self._remote_wgp_session = None
+        self._local_daemon_session = None
         super().close()
 
 
@@ -97,6 +120,11 @@ def resolve_session_for_backend(lazy_session, backend: str = "local"):
             return lazy_session.get_minimax()
         if hasattr(lazy_session, "get_for_backend"):
             return lazy_session.get_for_backend("minimax")
+    elif b in ("remote_wgp", "remote", "remote_gpu"):
+        if hasattr(lazy_session, "get_remote_wgp"):
+            return lazy_session.get_remote_wgp()
+        if hasattr(lazy_session, "get_for_backend"):
+            return lazy_session.get_for_backend("remote_wgp")
     if hasattr(lazy_session, "get_for_backend"):
         return lazy_session.get_for_backend("local")
     return lazy_session.get()
@@ -108,6 +136,8 @@ def _norm_engine_tag(raw: str | None) -> str:
         return "fal"
     if b in ("minimax", "minimax_api", "hailuo", "platform.minimax.io"):
         return "minimax"
+    if b in ("remote_wgp", "remote", "remote_gpu"):
+        return "remote_wgp"
     return "local"
 
 
@@ -121,6 +151,13 @@ def _write_status_file(status_file: Path, lock_file: Path, payload: dict, merge:
                 if isinstance(loaded, dict):
                     cur = loaded
             except Exception:
+                cur = {}
+        if cur:
+            p_bk = str(payload.get("backend") or "").strip().lower()
+            c_bk = str(cur.get("backend") or "").strip().lower()
+            p_stem = _clean_task_stem(payload.get("output_filename") or payload.get("filename"))
+            c_stem = _clean_task_stem(cur.get("output_filename") or cur.get("filename"))
+            if (p_bk and c_bk and p_bk != c_bk) or (p_stem and c_stem and p_stem != c_stem):
                 cur = {}
         cur.update(payload)
         cur["updated_at"] = round(time.time(), 3)
@@ -183,7 +220,7 @@ def clear_cancel_request(ctx: ProjectContext, backend: str | None = None, task_s
             except OSError: pass
 
 
-def format_progress_update(p, idx: int, filename: str, session=None) -> dict:
+def format_progress_update(p, idx: int, filename: str, session=None, backend: str | None = None) -> dict:
     """Normalizes a Wan2GP ProgressUpdate across all engine phases and sliding windows."""
     phase = getattr(p, "phase", None) or "inference"
     raw_phase = getattr(p, "raw_phase", None) or phase
@@ -233,6 +270,8 @@ def format_progress_update(p, idx: int, filename: str, session=None) -> dict:
     }
     if wgp_q is not None:
         payload["wgp_queue"] = wgp_q
+    if backend:
+        payload["backend"] = backend
     return payload
 
 
@@ -260,6 +299,10 @@ def execute_wgp_job(
         backend_tag, submit_msg = "minimax", "Submitting task to MiniMax API..."
     elif raw_b in ("fal", "fal.ai", "cloud") or cls_name == "FalSession":
         backend_tag, submit_msg = "fal", "Submitting task to fal.ai..."
+    elif cls_name == "LocalDaemonWgpSession":
+        backend_tag, submit_msg = "local", "Submitting task to Local GPU Daemon..."
+    elif raw_b in ("remote_wgp", "remote", "remote_gpu") or cls_name == "RemoteWgpSession":
+        backend_tag, submit_msg = "remote_wgp", "Submitting task to Remote GPU..."
     else:
         backend_tag, submit_msg = "local", "Submitting task to Wan2GP..."
     t_stem = _clean_task_stem(filename or (task_cfg or {}).get("output_filename"))
@@ -282,7 +325,7 @@ def execute_wgp_job(
             "status_text": submit_msg,
             "step": None,
             "total_steps": None,
-            "pct": 0.0 if backend_tag == "local" else None,
+            "pct": 0.0 if backend_tag in ("local", "remote_wgp") else None,
             "window_index": None,
             "window_count": None,
             "started_at": round(t0, 3),
@@ -293,7 +336,7 @@ def execute_wgp_job(
         task_stem=t_stem,
     )
 
-    submit_cfg = {k: v for k, v in task_cfg.items() if not str(k).startswith("_")} if (backend_tag == "local" and isinstance(task_cfg, dict)) else task_cfg
+    submit_cfg = {k: v for k, v in task_cfg.items() if not str(k).startswith("_")} if (backend_tag in ("local", "remote_wgp") and isinstance(task_cfg, dict)) else task_cfg
     job = session.submit_task(submit_cfg)
     import re as _re
     cancelled_by_user = False
@@ -333,7 +376,7 @@ def execute_wgp_job(
 
         if event.kind == "progress":
             p = event.data
-            prog = format_progress_update(p, idx, filename, session=session)
+            prog = format_progress_update(p, idx, filename, session=session, backend=backend_tag)
             sig = (
                 prog["phase"],
                 prog["raw_phase"],

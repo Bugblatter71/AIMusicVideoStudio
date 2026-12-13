@@ -1445,5 +1445,334 @@ class TestAnchorStudioAndStage1PromptRefs(unittest.TestCase):
                 self.assertIn(str(new_wgp.resolve()), (bat_ws / "config.local.bat").read_text(encoding="utf-8"))
 
 
+class TestStitchOptimizationAndDedup(unittest.TestCase):
+    def test_01_stage3_stream_copy_mux_and_progress(self):
+        from pipeline.stage3_master import assemble_progressive_master
+        ffmpeg_bin = resolve_ffmpeg_path(WORKSPACE_ROOT, "", None)
+        ffprobe_bin = ffmpeg_bin.with_name("ffprobe.exe" if ffmpeg_bin.name.lower().endswith(".exe") else "ffprobe")
+        with tempfile.TemporaryDirectory() as tmp:
+            _, cfg_path = _create_fixture_project(Path(tmp))
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            raw["scenes"] = [
+                {**raw["scenes"][0], "id": "S01", "start": 0.0, "end": 1.5},
+                {**raw["scenes"][1], "id": "S02", "start": 1.5, "end": 3.0},
+                {**raw["scenes"][1], "id": "S03", "start": 3.0, "end": 4.5, "anchor": "A01_Lead.jpg"},
+            ]
+            raw["project"]["total_duration"] = 4.5
+            cfg_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+            ctx = ProjectContext(cfg_path)
+            subprocess.run(
+                [str(ffmpeg_bin), "-y", "-f", "lavfi", "-i", "color=c=blue:s=640x360", "-frames:v", "1", str(ctx.anchors_dir / "A01_Lead.jpg")],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            s01 = ctx.renders_dir / "S01_solo_832x480.mp4"
+            s02 = ctx.renders_dir / "S02_silent_832x480.mp4"
+            for clip_p in (s01, s02):
+                subprocess.run(
+                    [str(ffmpeg_bin), "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:d=1.6:r=25",
+                     "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", str(clip_p)],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            meta = [
+                {"id": "S01", "start": 0.0, "end": 1.5, "clip": s01, "mode": "solo"},
+                {"id": "S02", "start": 1.5, "end": 3.0, "clip": s02, "mode": "silent_locked"},
+                {"id": "S03", "start": 3.0, "end": 4.5, "clip": ctx.renders_dir / "S03_missing.mp4", "mode": "silent_locked", "anchor": "A01_Lead.jpg"},
+            ]
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                self.assertTrue(assemble_progressive_master(ctx, meta))
+            out_log = buf.getvalue()
+            sigs_txt = (ctx.trimmed_dir / "trim_stream_sigs.json").read_text(encoding="utf-8") if (ctx.trimmed_dir / "trim_stream_sigs.json").is_file() else "{}"
+            self.assertIn("(stream copy)", out_log, f"Missing stream copy; sigs={sigs_txt}\nlog={out_log}")
+            self.assertTrue((ctx.trimmed_dir / "trim_stream_sigs.json").is_file())
+            self.assertTrue(ctx.master_output.is_file())
+            info = subprocess.check_output(
+                [str(ffprobe_bin), "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=pix_fmt,color_range", "-of", "csv=p=0", str(ctx.master_output)],
+                text=True,
+            ).strip()
+            self.assertEqual(info, "yuv420p,tv")
+            frames_out = subprocess.check_output(
+                [str(ffprobe_bin), "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=nb_frames", "-of", "csv=p=0", str(ctx.master_output)],
+                text=True,
+            ).strip()
+            self.assertIn(frames_out, ("112", "113"))
+
+    def test_02_coordinator_skips_duplicate_stitch_after_post_render_stitch(self):
+        import threading
+        import types
+        from ui import server_engines, server_workers
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp) / "proj"
+            (pdir / "work" / "jobs").mkdir(parents=True)
+            cfg_p = pdir / "demo.json"
+            cfg_p.write_text("{}", encoding="utf-8")
+            q_file = pdir / "work" / "jobs" / "v3_queue.json"
+            q_file.write_text("[]", encoding="utf-8")
+            logs: list[str] = []
+            stitch_calls: list[str] = []
+
+            class _FakeProc:
+                def __init__(self, *a, **kw):
+                    self.stdout = io.StringIO("[Progressive Master Updated] -> out.mp4\n")
+                    self.returncode = 0
+                def wait(self, timeout=None): return 0
+
+            srv = types.SimpleNamespace(
+                PROJECTS_DIR=Path(tmp),
+                RUNNER_SCRIPT=Path(tmp) / "runner.py",
+                WORKSPACE_ROOT=Path(tmp),
+                render_lock=threading.Lock(),
+                queue_file_lock=threading.Lock(),
+                enabled_engines={"local": True, "remote_wgp": False, "fal": False, "minimax": False},
+                max_parallel={"local": 1, "remote_wgp": 1, "fal": 1, "minimax": 1},
+                engine_slots={k: {} for k in server_engines.ENGINES},
+                engine_workers={k: {"running": False, "worker_id": 0} for k in server_engines.ENGINES},
+                current_worker_id=7,
+                queue_worker_active=True,
+                render_status={"running": True, "exit_code": 0},
+                _spawning_workers=False,
+                _session_rendered_any=True,
+                _session_failed_code=0,
+                _session_failed_engines=set(),
+                _render_stitch_seq=1,
+                _last_stitched_render_seq=0,
+                stitch_in_progress=False,
+                stitch_pending=False,
+                stitch_error=None,
+                stitch_progress=None,
+                resolve_engine_python=lambda: sys.executable,
+                broadcast_log=lambda m: logs.append(str(m)),
+                run_stitch_worker=lambda cp, sl: (stitch_calls.append(sl), server_workers.run_stitch_worker(cp, sl))[1],
+            )
+            server_engines.ensure_engine_state(srv)
+            with mock.patch.object(server_workers, "_srv", return_value=srv), \
+                 mock.patch.object(server_workers.subprocess, "Popen", _FakeProc), \
+                 mock.patch.object(server_engines, "schedule_idle_vlm_drain"):
+                self.assertTrue(server_workers.run_stitch_worker(str(cfg_p), "proj"))
+                self.assertEqual(srv._last_stitched_render_seq, 1)
+                stitch_calls.clear()
+                server_engines._coordinator_maybe_finish(srv, "proj", 7, str(cfg_p), q_file)
+            self.assertEqual(stitch_calls, [])
+            self.assertFalse(srv.queue_worker_active)
+            self.assertTrue(any("master video already up to date" in ln for ln in logs))
+
+    def test_26_anchor_renders_require_manual_activation_before_becoming_active(self):
+        import os
+        from pipeline.anchor_takes import collect_project_anchor_takes, prepare_targeted_anchor_queue_items
+        from pipeline.cli import parse_cli_and_config
+        from pipeline.stage2_scenes import run_stage2_scenes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp) / "projects"
+            tmp_p.mkdir()
+            proj_dir, cfg_path = _create_fixture_project(tmp_p, slug="anc_review", with_anchors=True)
+            a01_path = proj_dir / "work" / "anchors" / "A01_Lead.jpg"
+            orig_bytes = b"ORIGINAL_ACTIVE_A01" * 100
+            a01_path.write_bytes(orig_bytes)
+            a02_path = proj_dir / "work" / "anchors" / "A02_Wide.jpg"
+            a02_path.unlink(missing_ok=True)
+            s01_mp4 = proj_dir / "work" / "renders" / "S01_male_solo_832x480.mp4"
+            s01_mp4.write_bytes(b"MP4" * 20000)
+            old_t = time.time() - 10.0
+            os.utime(a01_path, (old_t, old_t))
+            os.utime(s01_mp4, (time.time() - 5.0, time.time() - 5.0))
+
+            ctx = ProjectContext(cfg_path)
+            lazy = LazyWgpSession(ctx)
+            state = {}
+            run_stage1_anchors(ctx, lazy, state, [], sync_only=True)
+            run_stage2_scenes(ctx, lazy, state, [], set(), sync_only=True)
+            orig_file_hash = state["anchor_file_hashes"]["A01"]
+
+            # CLI defaults: --anchors-only disables auto-activation; full pipeline or --activate-anchors enables it
+            ctx_ao, *_ = parse_cli_and_config([str(cfg_path), "--anchors-only", "A01"])
+            self.assertFalse(ctx_ao.activate_anchors)
+            ctx_aa, *_ = parse_cli_and_config([str(cfg_path), "--anchors-only", "A01", "--activate-anchors"])
+            self.assertTrue(ctx_aa.activate_anchors)
+            ctx_full, *_ = parse_cli_and_config([str(cfg_path)])
+            self.assertTrue(ctx_full.activate_anchors)
+
+            # 1. Existing active anchor A01: rendering a new take with auto_activate=False leaves A01_Lead.jpg untouched
+            regen = run_stage1_anchors(ctx, lazy, state, force_anchors=["A01:s202"], dummy_render=True, auto_activate=False)
+            self.assertEqual(regen, set())
+            self.assertEqual(a01_path.read_bytes(), orig_bytes)
+            self.assertEqual(state["anchor_file_hashes"]["A01"], orig_file_hash)
+            takes_map = collect_project_anchor_takes(proj_dir, ctx.anchors_dir, json.loads(cfg_path.read_text(encoding="utf-8")))
+            a01_takes = takes_map["A01"]["takes"]
+            self.assertEqual(len(a01_takes), 2)
+            self.assertEqual(takes_map["A01"]["active_take_id"], a01_takes[0]["take_id"])
+
+            # Dependent scene S01 stays completed until user picks the new take
+            with mock.patch.object(server, "PROJECTS_DIR", tmp_p):
+                q_before = {x["scene_id"]: x for x in server.compute_fast_project_queue("anc_review", force_recheck=True) if x.get("stage") != "anchor"}
+                self.assertEqual(q_before["S01"]["status"], "completed")
+
+                # 2. Brand-new anchor A02 (no active file on disk): stays unactivated until user clicks Use
+                run_stage1_anchors(ctx, lazy, state, force_anchors=["A02:s303"], dummy_render=True, auto_activate=False)
+                self.assertFalse(a02_path.exists())
+                st_t, _, raw_t = _call_handler("POST", "/api/anchors/takes", body={"slug": "anc_review"})
+                self.assertEqual(st_t, 200)
+                t_resp = json.loads(raw_t.decode("utf-8"))["anchor_takes"]
+                self.assertEqual(len(t_resp["A02"]["takes"]), 1)
+                self.assertEqual(t_resp["A02"]["active_take_id"], "")
+
+                # 3. User reviews and activates A01 take #2 via take-use -> promotes to disk and queues S01
+                st_u, _, raw_u = _call_handler(
+                    "POST", "/api/anchors/take-use",
+                    body={"slug": "anc_review", "aid": "A01", "take_id": a01_takes[1]["take_id"]},
+                )
+                self.assertEqual(st_u, 200)
+                self.assertNotEqual(a01_path.read_bytes(), orig_bytes)
+                q_after = {x["scene_id"]: x for x in server.compute_fast_project_queue("anc_review", force_recheck=True) if x.get("stage") != "anchor"}
+                self.assertEqual(q_after["S01"]["status"], "queued")
+                self.assertIn("ANCHOR A01", q_after["S01"]["reason"])
+
+                # Queue builder marks auto_activate only when explicitly requested (enqueue-all missing fill)
+                q_norm = prepare_targeted_anchor_queue_items(server, "anc_review", ["--anchors-only", "A01:s404"], is_worker_running=False)
+                self.assertFalse(any(it.get("auto_activate") for it in q_norm))
+                q_auto = prepare_targeted_anchor_queue_items(server, "anc_review", ["--anchors-only", "A01:s405"], is_worker_running=True, auto_activate=True)
+                self.assertTrue(all(it.get("auto_activate") is True for it in q_auto))
+
+    def test_27_ref_staleness_identifies_character_tag_and_ignores_anchor_source_refs(self):
+        import os
+        from pipeline.stage2_scenes import run_stage2_scenes
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp) / "projects"
+            tmp_p.mkdir()
+            proj_dir, cfg_path = _create_fixture_project(tmp_p, slug="ref_origin", with_anchors=True)
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["models"] = {
+                "default_anchor_renderer": 1,
+                "default_video_renderer": 9,
+                "anchor_shared_settings": {"image_refs": []},
+                "video_shared_settings": {},
+            }
+            cfg["characters"] = {
+                "maria": {
+                    "id": "maria",
+                    "name": "Maria",
+                    "default_look": "default",
+                    "physical_traits": "young woman",
+                    "looks": {
+                        "default": {
+                            "tag": "@maria",
+                            "description": "pale dress",
+                            "image_refs": ["work/anchors/A01_Lead.jpg"],
+                        }
+                    },
+                }
+            }
+            cfg["anchors"] = [
+                {"filename": "A01_Lead.jpg", "seed": 101, "prompt": "Shot 1"},
+                {"filename": "A02_Wide.jpg", "seed": 102, "prompt": "Shot 2", "image_refs": ["work/anchors/A01_Lead.jpg"]},
+            ]
+            cfg["scenes"] = [
+                {"id": "S01", "start": 0.0, "end": 3.0, "mode": "solo", "anchor": "A01_Lead.jpg", "prompt": "S1", "seed": 1},
+                {"id": "S02", "start": 3.0, "end": 6.0, "mode": "solo", "anchor": "A02_Wide.jpg", "prompt": "Wide architectural view", "seed": 2},
+                {"id": "S03", "start": 6.0, "end": 9.0, "mode": "solo", "anchor": "A02_Wide.jpg", "prompt": "@maria walking", "seed": 3},
+            ]
+            cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+            renders = proj_dir / "work" / "renders"
+            renders.mkdir(parents=True, exist_ok=True)
+            a01 = proj_dir / "work" / "anchors" / "A01_Lead.jpg"
+            a02 = proj_dir / "work" / "anchors" / "A02_Wide.jpg"
+            a01.write_bytes(b"A01_V1" * 300)
+            a02.write_bytes(b"A02_V1" * 300)
+            ctx = ProjectContext(cfg_path)
+            lazy = LazyWgpSession(ctx)
+            state = {}
+            for sc in ctx.scenes:
+                _, vrspec = ctx.resolve_video_renderer(sc)
+                r_str = ctx.resolve_scene_resolution(sc, vrspec)
+                (renders / f"{sc['id']}_solo_{r_str}.mp4").write_bytes(b"MP4" * 20000)
+            run_stage1_anchors(ctx, lazy, state, [], sync_only=True)
+            run_stage2_scenes(ctx, lazy, state, [], set(), sync_only=True)
+
+            # Touch A01 newer than all scene clips while A02 stays older
+            now_t = time.time() + 5.0
+            a01.write_bytes(b"A01_V2" * 300)
+            os.utime(a01, (now_t, now_t))
+            os.utime(a02, (time.time() - 5.0, time.time() - 5.0))
+
+            with mock.patch.object(server, "PROJECTS_DIR", tmp_p):
+                q = {x["scene_id"]: x for x in server.compute_fast_project_queue("ref_origin", force_recheck=True)}
+                self.assertEqual(q["S01"]["status"], "queued")
+                self.assertIn("ANCHOR A01", q["S01"]["reason"])
+                # S02's anchor A02 uses A01 as an anchor source, but S02 prompt doesn't use @maria -> stays completed!
+                self.assertEqual(q["S02"]["status"], "completed")
+                # S03 uses @maria whose character ref points to A01_Lead.jpg -> queued with clear (@maria) attribution
+                self.assertEqual(q["S03"]["status"], "queued")
+                self.assertIn("REF A01_Lead.jpg NEWER ON DISK (@maria)", q["S03"]["reason"])
+
+    def test_28_character_ref_pinned_to_anchor_take_is_isolated_and_preserved_on_take_delete(self):
+        import os
+        from pipeline.anchor_takes import collect_project_anchor_takes
+        from pipeline.stage2_scenes import run_stage2_scenes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp) / "projects"
+            tmp_p.mkdir()
+            proj_dir, cfg_path = _create_fixture_project(tmp_p, slug="pin_take_ref", with_anchors=True)
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["models"] = {"default_anchor_renderer": 1, "default_video_renderer": 9, "anchor_shared_settings": {"image_refs": []}, "video_shared_settings": {}}
+            cfg["anchors"] = [
+                {"filename": "A01_Lead.jpg", "seed": 101, "prompt": "Shot 1"},
+                {"filename": "A02_Wide.jpg", "seed": 102, "prompt": "Shot 2"},
+            ]
+            cfg["scenes"] = [
+                {"id": "S01", "start": 0.0, "end": 3.0, "mode": "solo", "anchor": "A01_Lead.jpg", "prompt": "S1", "seed": 1},
+                {"id": "S02", "start": 3.0, "end": 6.0, "mode": "solo", "anchor": "A02_Wide.jpg", "prompt": "@maria walking", "seed": 2},
+            ]
+            cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+            ctx = ProjectContext(cfg_path)
+            lazy = LazyWgpSession(ctx)
+            state = {}
+            run_stage1_anchors(ctx, lazy, state, force_anchors=["A01:s101"], dummy_render=True, auto_activate=True)
+            takes_a01 = collect_project_anchor_takes(proj_dir, ctx.anchors_dir, json.loads(cfg_path.read_text(encoding="utf-8")))["A01"]["takes"]
+            t1 = takes_a01[0]
+            cfg["characters"] = {
+                "maria": {
+                    "id": "maria", "name": "Maria", "default_look": "default", "physical_traits": "young woman",
+                    "looks": {"default": {"tag": "@maria", "description": "dress", "image_refs": [t1["rel_path"]]}},
+                }
+            }
+            cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+            ctx = ProjectContext(cfg_path)
+            renders = proj_dir / "work" / "renders"
+            renders.mkdir(parents=True, exist_ok=True)
+            for sc in ctx.scenes:
+                _, vrspec = ctx.resolve_video_renderer(sc)
+                r_str = ctx.resolve_scene_resolution(sc, vrspec)
+                (renders / f"{sc['id']}_solo_{r_str}.mp4").write_bytes(b"MP4" * 20000)
+            (ctx.anchors_dir / "A02_Wide.jpg").write_bytes(b"A02" * 500)
+            old_t = time.time() - 10.0
+            os.utime(proj_dir / t1["rel_path"], (old_t, old_t))
+            os.utime(ctx.anchors_dir / "A01_Lead.jpg", (old_t, old_t))
+            os.utime(ctx.anchors_dir / "A02_Wide.jpg", (old_t, old_t))
+            run_stage1_anchors(ctx, lazy, state, [], sync_only=True)
+            run_stage2_scenes(ctx, lazy, state, [], set(), sync_only=True)
+
+            # Regenerate & activate a brand new A01 take -> S01 queues, but S02 (@maria pinned to t1) stays completed!
+            run_stage1_anchors(ctx, lazy, state, force_anchors=["A01:s202"], dummy_render=True, auto_activate=True)
+            with mock.patch.object(server, "PROJECTS_DIR", tmp_p):
+                q = {x["scene_id"]: x for x in server.compute_fast_project_queue("pin_take_ref", force_recheck=True) if x.get("stage") != "anchor"}
+                self.assertEqual(q["S01"]["status"], "queued")
+                self.assertIn("ANCHOR A01", q["S01"]["reason"])
+                self.assertEqual(q["S02"]["status"], "completed")
+
+                # Deleting t1 from A01 vault preserves the file in references/maria/ so @maria never loses its ref!
+                st_del, _, _ = _call_handler("POST", "/api/anchors/take-delete", body={"slug": "pin_take_ref", "aid": "A01", "take_id": t1["take_id"]})
+                self.assertEqual(st_del, 200)
+                saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+                migrated_ref = saved["characters"]["maria"]["looks"]["default"]["image_refs"][0]
+                self.assertTrue(migrated_ref.startswith("references/maria/"))
+                self.assertTrue((proj_dir / migrated_ref).is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

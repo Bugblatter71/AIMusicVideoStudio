@@ -3,12 +3,14 @@ import re
 from pathlib import Path
 
 from .context import ProjectContext, resolve_scene_padding
-from .fal_catalog import resolve_fal_route, resolve_minimax_route, resolve_task_backend
-from .media_utils import _file_sha256, _sha256
+from .fal_catalog import is_ref2va_spec, resolve_fal_route, resolve_minimax_route, resolve_task_backend
+from .media_utils import _file_sha256, _norm_setting, _sha256
 from .upscale import stage2_filters_hash_payload
 from .prompts import (
     compile_modular_scene_prompt,
+    resolve_explicit_image_refs,
     resolve_marker_prompt,
+    resolve_ref2va_task_inputs,
     resolve_scene_negative_prompt,
     resolve_scene_refs,
 )
@@ -61,6 +63,8 @@ def _resolve_override_backend(ctx: ProjectContext, sc: dict, vrspec: dict, pass_
         sid = str(sc.get("id") or "")
         ovr = backend_overrides.get(out_name) or backend_overrides.get((sid.upper(), pass_num)) or backend_overrides.get((sid, pass_num)) or backend_overrides.get(sid.upper()) or backend_overrides.get(sid)
         norm = str(ovr or "").strip().lower()
+        if norm in ("remote_wgp", "remote", "remote_gpu"):
+            return "local"
         if norm in ("local", "fal", "minimax"):
             return norm
     return resolve_task_backend(ctx, sc=sc, rspec=vrspec, pass_num=pass_num, stage="video")
@@ -78,7 +82,7 @@ def load_queue_backend_overrides(ctx: ProjectContext, force_scenes: list[str] | 
                 if not isinstance(itm, dict):
                     continue
                 ovr = str(itm.get("backend_override") or itm.get("override_backend") or "").strip().lower()
-                if ovr in ("local", "fal", "minimax"):
+                if ovr in ("local", "remote_wgp", "fal", "minimax"):
                     if itm.get("output_filename"):
                         overrides[str(itm["output_filename"])] = ovr
                     if itm.get("scene_id"):
@@ -86,13 +90,52 @@ def load_queue_backend_overrides(ctx: ProjectContext, force_scenes: list[str] | 
         except (OSError, ValueError):
             pass
     cli_b = str(getattr(ctx, "cli_backend", "") or "").strip().lower()
-    if cli_b in ("local", "fal", "minimax") and force_scenes:
+    if cli_b in ("local", "remote_wgp", "fal", "minimax") and force_scenes:
         for sc in getattr(ctx, "scenes", []):
             sid = str(sc.get("id") or "")
             for p_n in (None, 1, 2):
                 if match_scene_pass(force_scenes, sid, p_n):
                     overrides[(sid.upper(), p_n)] = cli_b
     return overrides
+
+
+def _attach_video_ref_hash_fields(
+    payload: dict, ctx: ProjectContext, sc: dict, vrspec: dict, raw_prompt: str, exp_prompt: str, anchor_path: Path | None, *, pass_num: int | None = None
+) -> None:
+    """Populates `refs`, `ref_prompt_v`, and LTX-2 ref metadata identically across solo and duet passes."""
+    from .fal_catalog import is_ref2va_spec
+    from .ltx_refs import get_video_ref_mode, is_ltx2_ref_spec, resolve_ltx2_hash_refs, resolve_msr_remove_bg_flag
+
+    ltx_ref = is_ltx2_ref_spec(vrspec)
+    is_ref2va = is_ref2va_spec(vrspec) or (bool(vrspec.get("supports_image_refs")) and not ltx_ref)
+    if is_ref2va and not (pass_num == 2 and is_ltx2_ref_spec(vrspec)):
+        has_explicit, explicit_refs = resolve_explicit_image_refs(ctx.project_dir, sc=sc, vshared=ctx.video_shared_cfg)
+        cand_refs = ctx.resolve_scene_image_refs(sc, raw_prompt)
+        _, resolved_refs, missing_explicit = resolve_ref2va_task_inputs(
+            raw_prompt, exp_prompt,
+            tag_lookup=getattr(ctx, "tag_lookup", None),
+            supports_refs=True,
+            fallback_refs=cand_refs,
+            explicit_refs=explicit_refs,
+            has_explicit=has_explicit,
+            prompt_style=vrspec.get("prompt_style", "h3"),
+            variables=getattr(ctx, "variables", None),
+        )
+        ref_sigs = [(p.name, _file_sha256(p)) for p in resolved_refs] + [(f"missing:{p.name}", "missing") for p in missing_explicit]
+        if ref_sigs:
+            payload["refs"] = ref_sigs
+            payload["ref_prompt_v"] = 1
+    elif pass_num != 2 and ltx_ref:
+        ref_mode = get_video_ref_mode(vrspec)
+        if ref_mode in ("ltx2_msr", "ltx2_ingredients"):
+            payload["ref_mode"] = ref_mode
+            ltx_refs = resolve_ltx2_hash_refs(ctx, sc, vrspec, raw_prompt, anchor_path, pass_num=pass_num)
+            if ref_mode == "ltx2_msr":
+                payload["msr_bg"] = bool(sc.get("msr_use_start_as_bg", True))
+                subj_only = ltx_refs[1:] if (payload["msr_bg"] and anchor_path and ltx_refs and ltx_refs[0] == anchor_path and len(ltx_refs) > 1) else ltx_refs
+                payload["msr_rmbg"] = resolve_msr_remove_bg_flag(ctx, sc, vrspec, subj_only)
+            if ltx_refs:
+                payload["refs"] = [(p.name, _file_sha256(p)) for p in ltx_refs]
 
 
 def compute_project_task_hashes(
@@ -205,9 +248,6 @@ def compute_project_task_hashes(
             if has_custom_pad:
                 base_payload["pad"] = [head_pad, tail_pad]
             eff_backend = _resolve_override_backend(ctx, sc, vrspec, None, out_name, backend_overrides)
-            if eff_backend == "fal":
-                base_payload["backend"] = "fal"
-                base_payload["fal_endpoint"] = resolve_fal_route(vrspec, sc=sc, stage="video")["endpoint"]
             from .fal_catalog import is_ref2va_spec, read_local_config
             custom_app = read_local_config(getattr(ctx, "project_dir", None)).get("custom_fal_app", "")
             if eff_backend == "fal":
@@ -222,31 +262,12 @@ def compute_project_task_hashes(
             if supports_end and sc.get("anchor_end"):
                 _, a_end_p = ctx.resolve_anchor_path(sc.get("anchor_end"))
                 if a_end_p.exists():
+                    if not sc.get("chunks"):
+                        from .crt_screen import resolve_dynamic_crt_anchor_end
+                        a_end_p = resolve_dynamic_crt_anchor_end(ctx, sc, a_end_p, anchor_start=anchor_path) or a_end_p
                     base_payload["anchor_end"] = a_end_p.name
                     base_payload["a_end_hash"] = f"{_file_sha256(a_end_p)}"
-            if is_ref2va:
-                cand_refs = ctx.resolve_scene_image_refs(sc, raw_prompt)
-                resolved_refs: list[Path] = []
-                if getattr(ctx, "tag_lookup", None):
-                    if find_prompt_entities(raw_prompt, ctx.tag_lookup):
-                        _, resolved_refs = compile_character_prompt(raw_prompt, ctx.tag_lookup, True, fallback_refs=cand_refs)
-                if not resolved_refs:
-                    resolved_refs, _ = resolve_scene_refs(expanded_prompt, cand_refs)
-                if resolved_refs:
-                    base_payload["refs"] = [(p.name, _file_sha256(p)) for p in resolved_refs]
-                    base_payload["ref_prompt_v"] = 1
-            else:
-                from .ltx_refs import get_video_ref_mode, resolve_ltx2_hash_refs, resolve_msr_remove_bg_flag
-                ref_mode = get_video_ref_mode(vrspec)
-                if ref_mode in ("ltx2_msr", "ltx2_ingredients"):
-                    base_payload["ref_mode"] = ref_mode
-                    ltx_refs = resolve_ltx2_hash_refs(ctx, sc, vrspec, raw_prompt, anchor_path, pass_num=None)
-                    if ref_mode == "ltx2_msr":
-                        base_payload["msr_bg"] = bool(sc.get("msr_use_start_as_bg", True))
-                        subj_only = ltx_refs[1:] if (base_payload["msr_bg"] and anchor_path and ltx_refs and ltx_refs[0] == anchor_path and len(ltx_refs) > 1) else ltx_refs
-                        base_payload["msr_rmbg"] = resolve_msr_remove_bg_flag(ctx, sc, vrspec, subj_only)
-                    if ltx_refs:
-                        base_payload["refs"] = [(p.name, _file_sha256(p)) for p in ltx_refs]
+            _attach_video_ref_hash_fields(base_payload, ctx, sc, vrspec, raw_prompt, expanded_prompt, anchor_path, pass_num=None)
             from .seamless_chain import compute_scene_chain_hash_extras
             chain_extra = compute_scene_chain_hash_extras(ctx, sc, vrspec)
             if chain_extra:
@@ -338,29 +359,7 @@ def compute_project_task_hashes(
                 if a_end_p1.exists():
                     p1_base["anchor_end"] = a_end_p1.name
                     p1_base["a_end_hash"] = f"{_file_sha256(a_end_p1)}"
-            if is_ref2va_p1:
-                cand_refs = ctx.resolve_scene_image_refs(sc, raw_m)
-                resolved_p1: list[Path] = []
-                if getattr(ctx, "tag_lookup", None):
-                    if find_prompt_entities(raw_m, ctx.tag_lookup):
-                        _, resolved_p1 = compile_character_prompt(raw_m, ctx.tag_lookup, True, fallback_refs=cand_refs)
-                if not resolved_p1:
-                    resolved_p1, _ = resolve_scene_refs(exp_prompt_m, cand_refs)
-                if resolved_p1:
-                    p1_base["refs"] = [(p.name, _file_sha256(p)) for p in resolved_p1]
-                    p1_base["ref_prompt_v"] = 1
-            else:
-                from .ltx_refs import get_video_ref_mode, resolve_ltx2_hash_refs, resolve_msr_remove_bg_flag
-                ref_mode_p1 = get_video_ref_mode(vrspec_p1)
-                if ref_mode_p1 in ("ltx2_msr", "ltx2_ingredients"):
-                    p1_base["ref_mode"] = ref_mode_p1
-                    ltx_refs_p1 = resolve_ltx2_hash_refs(ctx, sc, vrspec_p1, raw_m, anchor_path, pass_num=1)
-                    if ref_mode_p1 == "ltx2_msr":
-                        p1_base["msr_bg"] = bool(sc.get("msr_use_start_as_bg", True))
-                        subj_only_p1 = ltx_refs_p1[1:] if (p1_base["msr_bg"] and anchor_path and ltx_refs_p1 and ltx_refs_p1[0] == anchor_path and len(ltx_refs_p1) > 1) else ltx_refs_p1
-                        p1_base["msr_rmbg"] = resolve_msr_remove_bg_flag(ctx, sc, vrspec_p1, subj_only_p1)
-                    if ltx_refs_p1:
-                        p1_base["refs"] = [(p.name, _file_sha256(p)) for p in ltx_refs_p1]
+            _attach_video_ref_hash_fields(p1_base, ctx, sc, vrspec_p1, raw_m, exp_prompt_m, anchor_path, pass_num=1)
             p1_payload = dict(p1_base, stem_m=stem_m)
             h_p1 = _sha256(p1_payload)
             h_p1_leg = _sha256(dict(p1_payload, start=start, end=end))
@@ -413,17 +412,7 @@ def compute_project_task_hashes(
                 mm_rt2 = resolve_minimax_route(vrspec_p2, sc=sc, pass_num=2, resolution=res_str)
                 p2_base["backend"] = "minimax"
                 p2_base["minimax_model"] = mm_rt2["minimax_model"]
-            if is_ref2va_spec(vrspec_p2):
-                cand_refs = ctx.resolve_scene_image_refs(sc, raw_f)
-                resolved_p2: list[Path] = []
-                if getattr(ctx, "tag_lookup", None):
-                    if find_prompt_entities(raw_f, ctx.tag_lookup):
-                        _, resolved_p2 = compile_character_prompt(raw_f, ctx.tag_lookup, True, fallback_refs=cand_refs)
-                if not resolved_p2:
-                    resolved_p2, _ = resolve_scene_refs(exp_prompt_f, cand_refs)
-                if resolved_p2:
-                    p2_base["refs"] = [(p.name, _file_sha256(p)) for p in resolved_p2]
-                    p2_base["ref_prompt_v"] = 1
+            _attach_video_ref_hash_fields(p2_base, ctx, sc, vrspec_p2, raw_f, exp_prompt_f, anchor_path, pass_num=2)
             p2_payload = dict(p2_base, stem_f=stem_f)
             h_p2 = _sha256(p2_payload)
             h_p2_leg = _sha256(dict(p2_payload, start=start, end=end, h_p1=h_p1_leg))
@@ -442,9 +431,162 @@ def compute_project_task_hashes(
     return results
 
 
+def has_chunk_anchor_in_regen(ctx: ProjectContext, sc: dict, regenerated_anchors: set[str]) -> str:
+    """Returns the first chunk anchor ID matching `regenerated_anchors`, or ''."""
+    if not regenerated_anchors or not isinstance(sc.get("chunks"), list) or not sc["chunks"]:
+        return ""
+    from .seam_pipeline import collect_scene_chunk_anchor_paths
+
+    for ca_id, ca_p in collect_scene_chunk_anchor_paths(ctx, sc):
+        if ca_id in regenerated_anchors or ca_p.name in regenerated_anchors:
+            return ca_id
+    return ""
+
+
+def _fast_task_settings_diff(
+    ctx: ProjectContext, sc: dict, vrspec: dict, pass_num: int | None, prev_settings: dict,
+) -> str | None:
+    """Pure-Python diff of task_settings keys not already hashed by compute_project_task_hashes."""
+    if not isinstance(prev_settings, dict):
+        return None
+    from .ltx_refs import is_ltx2_ref_spec
+
+    vshared = getattr(ctx, "video_shared_cfg", None) or {}
+    is_ref2va = is_ref2va_spec(vrspec)
+    is_ltx = is_ltx2_ref_spec(vrspec)
+    raw_apt = vrspec.get("audio_prompt_type", vshared.get("audio_prompt_type", ""))
+    if is_ref2va and raw_apt == "A":
+        raw_apt = "AS"
+
+    cur: dict[str, object] = {
+        "audio_prompt_type": raw_apt,
+        "custom_settings": dict(vrspec.get("custom_settings", vshared.get("custom_settings", {})) or {}),
+        "force_fps": str(vrspec.get("force_fps", vshared.get("force_fps", ""))),
+        "repeat_generation": vrspec.get("repeat_generation", vshared.get("repeat_generation", 1)),
+        "multi_prompts_gen_type": vrspec.get("multi_prompts_gen_type", vshared.get("multi_prompts_gen_type", "FG")),
+        "image_mode": vrspec.get("image_mode", vshared.get("image_mode", 0)),
+        "sliding_window_size": vrspec.get("sliding_window_size", vshared.get("sliding_window_size", 362)),
+        "sliding_window_overlap": vrspec.get("sliding_window_overlap", vshared.get("sliding_window_overlap", 18)),
+        "sliding_window_discard_last_frames": vrspec.get(
+            "sliding_window_discard_last_frames", vshared.get("sliding_window_discard_last_frames", 0)
+        ),
+        "sliding_window_trim_first_frames": vrspec.get(
+            "sliding_window_trim_first_frames", vshared.get("sliding_window_trim_first_frames", 0)
+        ),
+        "skip_steps_multiplier": vrspec.get("skip_steps_multiplier", vshared.get("skip_steps_multiplier", 0.08)),
+    }
+    if pass_num == 2:
+        cur["denoising_strength"] = vrspec.get("denoising_strength", vshared.get("denoising_strength", 1.0))
+        cur["masking_strength"] = vrspec.get("masking_strength", vshared.get("masking_strength", 1.0))
+        if not is_ltx and "I" not in str(prev_settings.get("video_prompt_type") or ""):
+            cur["video_prompt_type"] = vrspec.get("pass2_video_prompt_type", "GVA")
+    if not is_ltx:
+        cur["image_refs_relative_size"] = vrspec.get(
+            "image_refs_relative_size", vshared.get("image_refs_relative_size", 100)
+        )
+        cur["remove_background_images_ref"] = vrspec.get(
+            "remove_background_images_ref", vshared.get("remove_background_images_ref", 0)
+        )
+
+    for k, val in cur.items():
+        if k not in prev_settings:
+            if k == "custom_settings" and val:
+                return f"RENDER SETTINGS CHANGED: custom_settings None->{val!r}"
+            continue
+        pv = prev_settings.get(k)
+        if isinstance(val, dict) or isinstance(pv, dict):
+            changed = dict(pv or {}) != dict(val or {})
+        elif isinstance(val, bool) or isinstance(pv, bool):
+            changed = bool(pv) != bool(val)
+        else:
+            changed = _norm_setting(pv) != _norm_setting(val)
+        if changed:
+            return f"RENDER SETTINGS CHANGED: {k} {pv!r}->{val!r}"
+    return None
+
+
+def detect_extra_scene_staleness(
+    ctx: ProjectContext,
+    sc: dict,
+    out_name: str,
+    mp4_path: Path,
+    pass_num: int | None = None,
+    *,
+    stored_anchor_hashes: dict | None = None,
+    stored_task_settings: dict | None = None,
+    active_take: dict | None = None,
+    check_anchors_and_refs: bool = True,
+    check_chunks: bool = True,
+    check_settings: bool = True,
+    backend: str = "",
+) -> str | None:
+    """Checks chunk anchors, active scene/chunk refs, chunk cache freshness, and fast task settings diffs."""
+    if not ctx or not sc or not mp4_path or not mp4_path.is_file():
+        return None
+    mp4_mt = mp4_path.stat().st_mtime
+    has_chunks = pass_num != 2 and isinstance(sc.get("chunks"), list) and bool(sc["chunks"])
+    vrid, vrspec = ctx.resolve_video_renderer(sc, pass_num=pass_num)
+
+    if check_anchors_and_refs:
+        if has_chunks:
+            from .seam_pipeline import collect_scene_chunk_anchor_paths
+
+            for ca_id, ca_p in collect_scene_chunk_anchor_paths(ctx, sc):
+                if not ca_p.is_file():
+                    continue
+                ca_mt = ca_p.stat().st_mtime
+                if mp4_mt < ca_mt:
+                    return f"ANCHOR {ca_id} NEWER ON DISK"
+                if isinstance(stored_anchor_hashes, dict) and stored_anchor_hashes.get(ca_id):
+                    if _file_sha256(ca_p) != stored_anchor_hashes[ca_id]:
+                        return f"ANCHOR {ca_id} EDITED"
+
+        from .ltx_refs import collect_scene_active_ref_paths, describe_ref_path_origin, is_ltx2_ref_spec
+        wants_refs = bool(vrspec.get("supports_image_refs") or is_ref2va_spec(vrspec) or is_ltx2_ref_spec(vrspec))
+        if wants_refs:
+
+            raw_p = compile_modular_scene_prompt(sc, pass_num=pass_num)
+            ref_cands = list(collect_scene_active_ref_paths(ctx, sc, vrspec, raw_p, pass_num=pass_num))
+            ch_prompts: list[tuple[dict | None, str]] = [(None, raw_p)]
+            if has_chunks:
+                for ch in sc["chunks"]:
+                    if not isinstance(ch, dict):
+                        continue
+                    ch_raw = str(ch.get("prompt") or "").strip() or raw_p
+                    ch_prompts.append((ch, ch_raw))
+                    ref_cands.extend(collect_scene_active_ref_paths(ctx, sc, vrspec, ch_raw, pass_num=None, ch=ch))
+            seen_rp: set[str] = set()
+            for r_path in ref_cands:
+                rp_k = str(r_path).lower()
+                if rp_k in seen_rp:
+                    continue
+                seen_rp.add(rp_k)
+                if r_path.is_file() and mp4_mt < r_path.stat().st_mtime:
+                    src_tag = next((t for ch_o, cp_raw in ch_prompts for t in (describe_ref_path_origin(ctx, sc, r_path, cp_raw, ch=ch_o),) if t), "")
+                    return f"REF {r_path.name} NEWER ON DISK ({src_tag})" if src_tag else f"REF {r_path.name} NEWER ON DISK"
+
+    if check_settings and isinstance(stored_task_settings, dict):
+        diff_why = _fast_task_settings_diff(ctx, sc, vrspec, pass_num, stored_task_settings.get(out_name))
+        if diff_why:
+            return diff_why
+
+    if check_chunks and has_chunks:
+        from .seam_pipeline import evaluate_scene_chunks_status
+
+        ev = evaluate_scene_chunks_status(
+            ctx, sc, out_name, vrspec=vrspec, task_backend=backend, stored_anchor_hashes=stored_anchor_hashes,
+        )
+        if ev["has_cache"] and ev["has_stale"]:
+            return ev["stale_reason"] or "CHUNK CACHE STALE"
+
+    return None
+
+
 __all__ = [
     "_scene_id_matches",
     "match_scene_pass",
     "_stem_matches_legacy_render",
     "compute_project_task_hashes",
+    "has_chunk_anchor_in_regen",
+    "detect_extra_scene_staleness",
 ]

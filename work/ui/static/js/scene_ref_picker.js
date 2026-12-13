@@ -268,7 +268,7 @@
       const chip = document.createElement("div");
       chip.className = "anchor-src-chip";
       const base = String(rp).split("/").pop() || rp;
-      const tagTxt = mode === "ltx2_msr" ? `Subject ${i + 1}` : (mode === "ltx2_ingredients" ? `Cell ${i + 1}` : `<image${i + 1}>`);
+      const tagTxt = mode === "ltx2_msr" ? `Subject ${i + 1}` : (mode === "ltx2_ingredients" ? `Cell ${i + 1}` : `<image${i + 1}> (Auto)`);
       chip.innerHTML = `
         <img src="${esc(buildRefUrl(rp))}" alt="${esc(base)}" title="${esc(rp)}">
         <div class="anchor-src-chip-meta">

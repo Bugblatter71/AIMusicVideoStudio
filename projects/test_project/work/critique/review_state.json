@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "unreviewed_takes": [
+    {
+      "kind": "scene",
+      "id": "S01",
+      "take_id": "take_d5b09f736b5e",
+      "out_name": "S01_male_solo_960x544",
+      "backend": "local",
+      "completed_at": 1796558851.558
+    }
+  ],
+  "reviewed": {},
+  "scene_retries": {},
+  "anchor_retries": {},
+  "needs_human_review": {},
+  "last_batch_wake_at": null
+}

@@ -1639,7 +1639,7 @@ console.log('CANCEL_MULTI_ENGINE_OK');
             log_history = []
         ds = DummySrv()
         server_engines.ensure_engine_state(ds)
-        self.assertEqual(ds.enabled_engines, {"local": True, "fal": False, "minimax": False})
+        self.assertEqual(ds.enabled_engines, {"local": True, "remote_wgp": False, "fal": False, "minimax": False})
 
         # Verify state_and_utils.js default queueFilter + queue_engines.js read-only All/Done behavior
         state_js = (WORKSPACE_ROOT / "work" / "ui" / "static" / "js" / "state_and_utils.js").read_text(encoding="utf-8")
@@ -1671,7 +1671,7 @@ vm.runInContext(fs.readFileSync("work/ui/static/js/queue_engines.js", "utf8"), c
 vm.runInContext(fs.readFileSync("work/ui/static/js/queue_and_console.js", "utf8"), ctx);
 
 assert.strictEqual(fs.readFileSync("work/ui/static/js/queue_and_console.js", "utf8").includes("RENDERING TASK ["), false);
-assert.deepStrictEqual(JSON.parse(JSON.stringify(ctx.getEnabledEnginesMap())), { local: true, fal: false, minimax: false });
+assert.deepStrictEqual(JSON.parse(JSON.stringify(ctx.getEnabledEnginesMap())), { local: true, remote_wgp: false, fal: false, minimax: false });
 const qItem = { filename: "S01_solo.mp4", status: "queued", backend: "fal", resolved_default_backend: "local", backend_override: "fal" };
 ctx.state.queueFilter = "queued";
 assert.ok(ctx.renderQueueEngineCell(qItem).includes('class="queue-engine-select'));
@@ -1998,6 +1998,19 @@ console.log("DONE_HISTORY_VM_OK");
                 self.assertEqual(len(d2), 2)
                 self.assertEqual({x.get("take_id") for x in d2}, {tk["take_id"], tk2["take_id"]})
 
+                # FORCED re-render of the same take_id hours later refreshes completed_at & elapsed and moves it to row #1
+                tk_forced = after_scene_render(
+                    ctx, sc_obj, None, s01_stem, mp4, "hash_take1_aaaa1111",
+                    {"seed": 1001, "prompt": "Singing 1", "resolution": "832x480", "model_type": "minimax_h3_fl2va_pruned_pdd"},
+                    elapsed=41.2, state=state, created_at=t_take + 3600.0,
+                )
+                self.assertEqual(tk_forced["take_id"], tk["take_id"])
+                d3 = server.get_done_queue_history(server, "dup_done_proj", [])
+                self.assertEqual(len(d3), 2)
+                self.assertEqual(d3[0]["take_id"], tk["take_id"])
+                self.assertEqual(d3[0]["completed_at"], t_take + 3600.0)
+                self.assertEqual(d3[0]["elapsed"], 41.2)
+
         # Frontend Node VM: optimistic SSE [QUEUE_DONE] + server COMPLETED/take response 7-15s later stays 1 Done row
         node_script = """
 const fs = require("fs");
@@ -2041,6 +2054,15 @@ ctx.applyQueueApiResponse({
 });
 ctx.renderQueueUI();
 assert.strictEqual(ctx.document.getElementById("countDone").textContent, 2);
+
+// FORCED re-render of existing take_id hours later refreshes its timestamp & elapsed in memory
+ctx.applyQueueApiResponse({
+  slug: "projDup",
+  done_queue: [{ history_id: "take:take_aaa1", filename: "S01_solo.mp4", output_filename: "S01_solo", scene_id: "S01", status: "completed", completed_at: sseNowSec + 500.0, elapsed: 49.5, take_id: "take_aaa1", take_number: 1, reason: "Take 1" }],
+});
+const refreshedA = ctx.state.doneQueue.find((x) => x.take_id === "take_aaa1");
+assert.strictEqual(refreshedA.completed_at, sseNowSec + 500.0);
+assert.strictEqual(refreshedA.elapsed, 49.5);
 console.log("DONE_DEDUP_VM_OK");
 """
         res = subprocess.run(["node", "-e", node_script], cwd=str(WORKSPACE_ROOT), capture_output=True, text=True)

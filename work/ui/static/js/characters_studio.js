@@ -672,13 +672,11 @@
       }
     });
 
-    if (distinctEntities.length === 0) {
-      container.innerHTML = "";
-      return;
-    }
-
-    let totalImages = 0;
-    distinctEntities.forEach((e) => (totalImages += (e.image_refs || []).length));
+    const directRefs = (textareaId !== "scenePromptF" && Array.isArray(sc?.image_refs)) ? sc.image_refs.filter(Boolean) : [];
+    const seenEntityPaths = new Set(distinctEntities.flatMap((e) => (e.image_refs || []).map((p) => String(p).toLowerCase())));
+    const extraDirect = directRefs.filter((p) => !seenEntityPaths.has(String(p).toLowerCase()));
+    if (!distinctEntities.length && !extraDirect.length) { container.innerHTML = ""; return; }
+    const totalImages = distinctEntities.reduce((s, e) => s + (e.image_refs || []).length, 0) + extraDirect.length;
 
     const badgeText = refMode === "ltx2_msr"
       ? `✓ LTX-2.5 MSR Mode (BG + ${Math.min(totalImages, 4)}/4 Subject Slots)`
@@ -688,42 +686,29 @@
       : `<div style="font-size:11px;color:#38bdf8;margin-bottom:4px;">ℹ Text-Only Model (Ref Images Bypassed — Expands to Natural Language Description)</div>`;
 
     const dur = Math.max(0, (sc.end || 0) - (sc.start || 0));
-    const pacingTip =
-      distinctEntities.length > 3 && dur < 8.0
-        ? `<div style="font-size: 10px; color: #fbbf24; margin-top: 4px; padding: 2px 6px; background: rgba(245, 158, 11, 0.1); border-radius: 4px;">
-            💡 Tip: ${distinctEntities.length} subjects in ${dur.toFixed(1)}s — use &lt;marker&gt; cues to sequence camera pans cleanly.
-          </div>`
-        : "";
+    const pacingTip = distinctEntities.length > 3 && dur < 8.0
+      ? `<div style="font-size: 10px; color: #fbbf24; margin-top: 4px; padding: 2px 6px; background: rgba(245, 158, 11, 0.1); border-radius: 4px;">💡 Tip: ${distinctEntities.length} subjects in ${dur.toFixed(1)}s — use &lt;marker&gt; cues to sequence camera pans cleanly.</div>`
+      : "";
 
     let picCounter = refMode === "h3_ref2va" ? 2 : 1;
-    const chipsHtml = distinctEntities
-      .map((e) => {
-        const assignedPics = [];
-        (e.image_refs || []).forEach(() => {
-          if ((refMode === "h3_ref2va" && picCounter <= 10) || (refMode !== "h3_ref2va" && picCounter <= maxSlots)) {
-            assignedPics.push(refMode === "ltx2_msr" ? `Subject ${picCounter}` : (refMode === "ltx2_ingredients" ? `Sheet ${picCounter}` : `<Picture ${picCounter}>`));
-            picCounter++;
-          }
-        });
-        const picsLabel = supportsRefs && assignedPics.length ? assignedPics.join(", ") : "TXT Expansion";
-        const avatarUrl = e.avatar ? `/media/${slug}/ref/${e.avatar}` : "";
+    const nextSlotLbl = () => {
+      if (!((refMode === "h3_ref2va" && picCounter <= 10) || (refMode !== "h3_ref2va" && picCounter <= maxSlots))) return "";
+      const lbl = refMode === "ltx2_msr" ? `Subject ${picCounter}` : (refMode === "ltx2_ingredients" ? `Sheet ${picCounter}` : `<Picture ${picCounter}>`);
+      picCounter++;
+      return lbl;
+    };
+    const chipsHtml = distinctEntities.map((e) => {
+      const assignedPics = (e.image_refs || []).map(() => nextSlotLbl()).filter(Boolean);
+      const picsLabel = supportsRefs && assignedPics.length ? assignedPics.join(", ") : "TXT Expansion";
+      const avatarUrl = e.avatar ? `/media/${slug}/ref/${e.avatar}` : "";
+      return `<div class="ref-chip" style="display:flex;align-items:center;gap:6px;background:rgba(30,41,59,0.8);border:1px solid #475569;border-radius:6px;padding:3px 8px;font-size:11px;" title="${escapeHtml(e.desc || "")}">${avatarUrl ? `<img src="${escapeHtml(avatarUrl)}" style="width:18px;height:18px;border-radius:3px;object-fit:cover;" onerror="this.style.display='none'">` : ""}<span style="font-weight:600;color:#f8fafc;">${escapeHtml(e.tag)}</span><span style="color:#94a3b8;font-size:10px;">[${escapeHtml(picsLabel)}]</span><button type="button" class="btn-remove-chip-tag" data-tag="${escapeHtml(e.tag)}" data-textarea="${escapeHtml(textareaId)}" style="background:none;border:none;color:#94a3b8;cursor:pointer;font-size:12px;padding:0 2px;" title="Remove tag from prompt">&times;</button></div>`;
+    }).join("") + extraDirect.map((rp) => {
+      const slot = supportsRefs ? (nextSlotLbl() || "Skipped") : "Bypassed";
+      const base = String(rp).split("/").pop() || rp;
+      return `<div class="ref-chip" style="display:flex;align-items:center;gap:6px;background:rgba(30,41,59,0.8);border:1px solid #475569;border-radius:6px;padding:3px 8px;font-size:11px;" title="${escapeHtml(rp)}"><img src="${escapeHtml(`/media/${slug}/ref/${rp}`)}" style="width:18px;height:18px;border-radius:3px;object-fit:cover;" onerror="this.style.display='none'"><span style="font-weight:600;color:#e2e8f0;">${escapeHtml(base)}</span><span style="color:#94a3b8;font-size:10px;">[${escapeHtml(slot)}]</span></div>`;
+    }).join("");
 
-        return `
-        <div class="ref-chip" style="display: flex; align-items: center; gap: 6px; background: rgba(30, 41, 59, 0.8); border: 1px solid #475569; border-radius: 6px; padding: 3px 8px; font-size: 11px;" title="${escapeHtml(e.desc || "")}">
-          ${avatarUrl ? `<img src="${escapeHtml(avatarUrl)}" style="width: 18px; height: 18px; border-radius: 3px; object-fit: cover;" onerror="this.style.display='none'">` : ""}
-          <span style="font-weight: 600; color: #f8fafc;">${escapeHtml(e.tag)}</span>
-          <span style="color: #94a3b8; font-size: 10px;">[${escapeHtml(picsLabel)}]</span>
-          <button type="button" class="btn-remove-chip-tag" data-tag="${escapeHtml(e.tag)}" data-textarea="${escapeHtml(textareaId)}" style="background: none; border: none; color: #94a3b8; cursor: pointer; font-size: 12px; padding: 0 2px;" title="Remove tag from prompt">&times;</button>
-        </div>`;
-      })
-      .join("");
-
-    container.innerHTML = `
-      <div style="padding: 6px 10px; background: rgba(15, 23, 42, 0.6); border: 1px dashed #334155; border-radius: 6px;">
-        ${headerBadge}
-        <div style="display: flex; flex-wrap: wrap; gap: 6px;">${chipsHtml}</div>
-        ${pacingTip}
-      </div>`;
+    container.innerHTML = `<div style="padding:6px 10px;background:rgba(15,23,42,0.6);border:1px dashed #334155;border-radius:6px;">${headerBadge}<div style="display:flex;flex-wrap:wrap;gap:6px;">${chipsHtml}</div>${pacingTip}</div>`;
 
     container.querySelectorAll(".btn-remove-chip-tag").forEach((btn) => {
       btn.addEventListener("click", () => {

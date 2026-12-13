@@ -136,6 +136,64 @@
     return data;
   }
 
+  function _applyChunkTimingEdit(sc, idx, kind, rawVal) {
+    const chunks = Array.isArray(sc?.chunks) ? sc.chunks : [];
+    const ch = chunks[idx];
+    if (!ch || chunks.length < 2) return false;
+    const val = Number(rawVal);
+    if (!Number.isFinite(val)) return false;
+    const r2 = (x) => Number(Number(x).toFixed(2));
+    const sceneDur = Math.max(0.2, r2((parseFloat(sc.end) || 0) - (parseFloat(sc.start) || 0)));
+    const minD = Math.min(0.5, Math.max(0.1, r2(sceneDur / (chunks.length * 2))));
+    chunks[0].start_offset = 0;
+    chunks[chunks.length - 1].end_offset = sceneDur;
+
+    if (kind === "start") {
+      if (idx <= 0) return false;
+      const prev = chunks[idx - 1];
+      const minS = r2((Number(prev.start_offset) || 0) + minD);
+      const maxS = r2((Number(ch.end_offset) || sceneDur) - minD);
+      if (maxS < minS) return false;
+      const clamped = r2(Math.max(minS, Math.min(maxS, val)));
+      ch.start_offset = clamped;
+      prev.end_offset = clamped;
+    } else if (kind === "end") {
+      if (idx >= chunks.length - 1) return false;
+      const next = chunks[idx + 1];
+      const minE = r2((Number(ch.start_offset) || 0) + minD);
+      const maxE = r2((Number(next.end_offset) || sceneDur) - minD);
+      if (maxE < minE) return false;
+      const clamped = r2(Math.max(minE, Math.min(maxE, val)));
+      ch.end_offset = clamped;
+      next.start_offset = clamped;
+    } else if (kind === "dur") {
+      if (idx < chunks.length - 1) return _applyChunkTimingEdit(sc, idx, "end", (Number(ch.start_offset) || 0) + val);
+      return _applyChunkTimingEdit(sc, idx, "start", (Number(ch.end_offset) || sceneDur) - val);
+    } else {
+      return false;
+    }
+    return true;
+  }
+  window._applyChunkTimingEdit = _applyChunkTimingEdit;
+
+  function _effectiveChunkStMap(sc, stByIdLower) {
+    const out = {};
+    const chunks = Array.isArray(sc?.chunks) ? sc.chunks : [];
+    let staleChain = false;
+    chunks.forEach((ch, i) => {
+      const cid = String(ch?.id || `c${String(i + 1).padStart(2, "0")}`).toLowerCase();
+      const raw = stByIdLower[cid];
+      if (!raw) { staleChain = true; return; }
+      const sOff = Number(ch.start_offset || 0), eOff = Number(ch.end_offset || 0);
+      const timMatch = raw.start_offset === undefined || (Math.abs(Number(raw.start_offset) - sOff) <= 0.02 && Math.abs(Number(raw.end_offset) - eOff) <= 0.02);
+      const prMatch = raw.prompt === undefined || String(raw.prompt || "").trim() === String(ch.prompt || "").trim();
+      const sdMatch = raw.seed === undefined || (raw.seed ?? null) === (ch.seed ?? null);
+      if (!timMatch || !prMatch || !sdMatch) staleChain = true;
+      out[cid] = staleChain ? { ...raw, rendered: false, dirty: true } : raw;
+    });
+    return out;
+  }
+
   function _renderIntoHost(sc) {
     const host = document.getElementById("seamlessChainHost");
     if (!host || !sc) return;
@@ -176,18 +234,18 @@
 
     const dur = Math.max(1, (parseFloat(sc.end) || 0) - (parseFloat(sc.start) || 0));
     const defParts = Math.max(2, Math.min(8, Math.round(dur / 5.0)));
-    const allRendered = chunks.length > 0 && chunks.every((c, i) => Boolean(stById[c.id || `c${String(i + 1).padStart(2, "0")}`]?.rendered));
     const disabledAttr = sc.locked ? " disabled" : "";
 
     const qMatch = _findSceneQueueItem(sc.id);
     const qpById = Object.fromEntries((qMatch?.chunks_progress || []).map((p) => [String(p.id || "").toLowerCase(), p]));
-    const stByIdLower = Object.fromEntries(Object.entries(stById).map(([k, v]) => [String(k).toLowerCase(), v]));
+    const stByIdLower = _effectiveChunkStMap(sc, Object.fromEntries(Object.entries(stById).map(([k, v]) => [String(k).toLowerCase(), v])));
+    const allRendered = chunks.length > 0 && chunks.every((c, i) => Boolean(stByIdLower[String(c.id || `c${String(i + 1).padStart(2, "0")}`).toLowerCase()]?.rendered));
     const liveSceneChunk = _resolveSceneLiveChunk(sc, qMatch, qpById, stByIdLower);
 
     const projAnchors = (window.state?.projectData?.anchors || []).map((a) => String(a?.filename || "").trim()).filter(Boolean);
-    const _anchorOptsHtml = (curVal, defLabel) => {
+    const _anchorOptsHtml = (curVal, defLabel, extraOpts = "") => {
       const seen = new Set();
-      let h = `<option value="">${_escape(defLabel)}</option>`;
+      let h = `<option value="">${_escape(defLabel)}</option>${extraOpts}`;
       projAnchors.forEach((fn) => {
         seen.add(fn);
         h += `<option value="${_escape(fn)}"${curVal === fn ? " selected" : ""}>${_escape(fn)}</option>`;
@@ -200,12 +258,20 @@
     chunks.forEach((ch, idx) => {
       const cid = ch.id || `c${String(idx + 1).padStart(2, "0")}`;
       const cst = _computeChunkDisplayState(cid, stByIdLower[cid.toLowerCase()] || {}, qpById[cid.toLowerCase()] || null, liveSceneChunk, qMatch);
-      const cdur = ((Number(ch.end_offset) || 0) - (Number(ch.start_offset) || 0)).toFixed(1);
+      const sOff = Number(ch.start_offset || 0), eOff = Number(ch.end_offset || 0);
+      const cdurNum = Math.max(0.1, Number((eOff - sOff).toFixed(2)));
+      const cdur = cdurNum.toFixed(1);
+      const scStart = Number(sc.start || 0);
       const stripHtml = cst.stripUrl ? `<img src="${_escape(cst.stripUrl)}" class="seamless-chunk-strip" alt="${_escape(cid)}">` : "";
       const pill = `<span data-chunk-pill="${_escape(cid)}" style="color:${cst.pillColor};font-size:10px;${cst.pillWeight ? `font-weight:${cst.pillWeight};` : ""}">${cst.pillText}</span>`;
       const barHtml = `<div class="seamless-chunk-mini-bar" data-chunk-bar-wrap="${_escape(cid)}"${cst.isRendering ? "" : ' style="display:none;"'}><div data-chunk-bar="${_escape(cid)}" style="width:${cst.barWidth}%;"></div></div>`;
       const startDef = idx === 0 ? (sc.continue_from ? "Upstream Tail" : "Scene Start") : `${chunks[idx - 1].id || "Prev"} Tail`;
       const endDef = idx === chunks.length - 1 && sc.anchor_end ? "Scene End" : "None";
+      let c01StartExtra = "";
+      if (idx === 0 && curIdx > 0) {
+        if (!sc.continue_from && compat.ok) c01StartExtra = `<option value="__UPSTREAM_TAIL__">🔗 Upstream Tail (Previous Scene)</option>`;
+        else if (sc.continue_from) c01StartExtra = `<option value="__SCENE_START__">✂ Scene Start Anchor (Disable Upstream)</option>`;
+      }
       const srcTag = ch.anchor ? `✂ Cut: ${ch.anchor}` : (idx === 0 ? (sc.continue_from ? "← Upstream Tail" : "← Start Anchor") : `← ${chunks[idx - 1].id || "Prev"} Tail`);
       chunksHtml += `
         <div class="seamless-chunk-item${cst.isRendering ? " rendering" : (cst.isRendered ? " rendered" : "")}" data-chunk-idx="${idx}" data-chunk-card="${_escape(cid)}">
@@ -216,16 +282,23 @@
             ${stripHtml}
           </div>
           <div class="seamless-chunk-controls">
+            <div class="seamless-chunk-timing-row" style="display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;font-size:10px;color:#94a3b8;">
+              <label title="${idx === 0 ? "First chunk always starts at 0.0s" : "Adjusts split boundary with previous chunk"}">Start (s): <input type="number" step="0.1" min="0" data-chunk-timing="start" data-chunk-idx="${idx}" value="${Number(sOff.toFixed(2))}" style="width:60px;font-size:10px;padding:2px 4px;background:#020617;color:#e2e8f0;border:1px solid #334155;border-radius:3px;"${(idx === 0 || sc.locked) ? " disabled" : ""}></label>
+              <label title="${idx === chunks.length - 1 ? "Last chunk always ends at scene end" : "Adjusts split boundary with next chunk"}">End (s): <input type="number" step="0.1" min="0.1" data-chunk-timing="end" data-chunk-idx="${idx}" value="${Number(eOff.toFixed(2))}" style="width:60px;font-size:10px;padding:2px 4px;background:#020617;color:#e2e8f0;border:1px solid #334155;border-radius:3px;"${(idx === chunks.length - 1 || sc.locked) ? " disabled" : ""}></label>
+              <label title="${idx === chunks.length - 1 ? "Adjusts duration by moving start boundary" : "Adjusts duration by moving end boundary"}">Dur (s): <input type="number" step="0.1" min="0.1" data-chunk-timing="dur" data-chunk-idx="${idx}" value="${cdurNum}" style="width:58px;font-size:10px;padding:2px 4px;background:#020617;color:#e2e8f0;border:1px solid #334155;border-radius:3px;"${(chunks.length < 2 || sc.locked) ? " disabled" : ""}></label>
+              <span style="color:#64748b;" title="Song timeline range for this chunk">@ ${(scStart + sOff).toFixed(1)}–${(scStart + eOff).toFixed(1)}s</span>
+            </div>
             <textarea class="seamless-chunk-prompt" rows="2" data-chunk-field="prompt" data-chunk-idx="${idx}" placeholder="Inherit scene prompt (optional beat override)..."${disabledAttr}>${_escape(ch.prompt || "")}</textarea>
             <div style="display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center;font-size:10px;color:#94a3b8;">
-              <label>Seed: <input type="number" data-chunk-field="seed" data-chunk-idx="${idx}" value="${ch.seed ?? ""}" style="width:68px;font-size:10px;padding:2px 4px;background:#020617;color:#e2e8f0;border:1px solid #334155;border-radius:3px;"${disabledAttr}></label>
-              <label title="Optional start anchor image (starts a fresh cut on this chunk instead of continuing previous tail)">Start Img: <select data-chunk-field="anchor" data-chunk-idx="${idx}" style="max-width:155px;font-size:10px;padding:2px 4px;background:#020617;color:#e2e8f0;border:1px solid #334155;border-radius:3px;"${disabledAttr}>${_anchorOptsHtml(ch.anchor || "", `Auto (${startDef})`)}</select></label>
+              <label>Seed: <input type="number" data-chunk-field="seed" data-chunk-idx="${idx}" value="${ch.seed ?? ""}" placeholder="${(Number(sc.seed ?? 1000) || 1000) + idx}" style="width:68px;font-size:10px;padding:2px 4px;background:#020617;color:#e2e8f0;border:1px solid #334155;border-radius:3px;"${disabledAttr}></label>
+              <label title="Optional start anchor image (starts a fresh cut on this chunk instead of continuing previous tail)">Start Img: <select data-chunk-field="anchor" data-chunk-idx="${idx}" style="max-width:155px;font-size:10px;padding:2px 4px;background:#020617;color:#e2e8f0;border:1px solid #334155;border-radius:3px;"${disabledAttr}>${_anchorOptsHtml(ch.anchor || "", `Auto (${startDef})`, c01StartExtra)}</select></label>
               <label title="Optional target end anchor image to land on by the end of this chunk">End Img: <select data-chunk-field="anchor_end" data-chunk-idx="${idx}" style="max-width:155px;font-size:10px;padding:2px 4px;background:#020617;color:#e2e8f0;border:1px solid #334155;border-radius:3px;"${disabledAttr}>${_anchorOptsHtml(ch.anchor_end || "", endDef)}</select></label>
               <span style="color:${ch.anchor ? "#fcd34d" : "#94a3b8"};">${_escape(srcTag)}${ch.anchor_end ? ` → ${_escape(ch.anchor_end)}` : ""}</span>
             </div>
           </div>
           <div class="seamless-chunk-actions">
             <button type="button" class="btn btn-sm btn-render-from-chunk" data-chunk-id="${_escape(cid)}" style="font-size:10px;padding:3px 8px;background:rgba(14,165,233,0.16);color:#7dd3fc;border:1px solid rgba(56,189,248,0.45);"${compat.ok && !sc.locked ? "" : " disabled"}>▶ Render from ${_escape(cid.toUpperCase())}</button>
+            <button type="button" class="btn btn-sm btn-remove-chunk" data-chunk-id="${_escape(cid)}" data-chunk-idx="${idx}" style="font-size:10px;padding:3px 8px;color:#fca5a5;border:1px solid rgba(239,68,68,0.4);background:rgba(239,68,68,0.1);" title="Remove ${_escape(cid.toUpperCase())} (merges time span into adjacent chunk; reverts to single clip if &lt; 2 remain)"${disabledAttr}>✕ Remove</button>
           </div>
         </div>`;
     });
@@ -256,8 +329,9 @@
                 <option value="0"${Number(seam.overlap_frames) === 0 ? " selected" : ""}>Auto (${_chunkStatus?.default_overlap || "18f H3 / 9f LTX-2"})</option>
                 <option value="18"${Number(seam.overlap_frames) === 18 ? " selected" : ""}>18f (~0.75s · H3)</option>
                 <option value="35"${Number(seam.overlap_frames) === 35 ? " selected" : ""}>35f (~1.46s · H3)</option>
-                <option value="9"${Number(seam.overlap_frames) === 9 ? " selected" : ""}>9f (~0.38s · LTX-2/Wan)</option>
+                <option value="9"${Number(seam.overlap_frames) === 9 ? " selected" : ""}>9f (~0.38s · LTX-2)</option>
                 <option value="17"${Number(seam.overlap_frames) === 17 ? " selected" : ""}>17f (~0.71s · LTX-2)</option>
+                <option value="1"${Number(seam.overlap_frames) === 1 ? " selected" : ""}>1f (Wan 2.2 I2V/TI2V)</option>
               </select>
             </div>
             <div class="form-group" style="width:92px;">
@@ -309,6 +383,7 @@
       _renderIntoHost(sc);
     });
 
+    window.syncChunkOverrideHints?.(sc);
     if (_collapsed) return;
 
     document.getElementById("chainContinueFrom")?.addEventListener("change", (e) => {
@@ -347,11 +422,26 @@
       _dirty();
     });
 
+    host.querySelectorAll("[data-chunk-timing]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const ci = Number(el.dataset.chunkIdx);
+        const kind = el.dataset.chunkTiming;
+        if (!_applyChunkTimingEdit(sc, ci, kind, el.value)) {
+          _renderIntoHost(sc);
+          return;
+        }
+        _dirty();
+        window.updateInspectorSceneHeader?.(sc);
+        window.recordHistorySnapshot?.(`Adjust ${String(sc.chunks?.[ci]?.id || `c${ci + 1}`).toUpperCase()} timing on ${sc.id}`);
+        _renderIntoHost(sc);
+      });
+    });
+
     host.querySelectorAll("[data-chunk-field]").forEach((el) => {
       if (el.dataset.chunkField === "prompt") {
         el.addEventListener("input", () => {
           const ci = Number(el.dataset.chunkIdx);
-          if (sc.chunks?.[ci]) { sc.chunks[ci].prompt = el.value; _dirty(); }
+          if (sc.chunks?.[ci]) { sc.chunks[ci].prompt = el.value; _dirty(); _applyChunkStatusesToDom(host, sc, _findSceneQueueItem(sc.id)); }
           el.style.height = "auto";
           if (el.scrollHeight > 0) el.style.height = `${Math.max(52, el.scrollHeight + 4)}px`;
         });
@@ -362,13 +452,23 @@
         if (!sc.chunks?.[ci]) return;
         if (fld === "seed") sc.chunks[ci][fld] = el.value === "" ? undefined : Number(el.value);
         else if (fld === "anchor" || fld === "anchor_end") {
-          if (el.value) sc.chunks[ci][fld] = el.value;
-          else delete sc.chunks[ci][fld];
+          if (ci === 0 && fld === "anchor" && el.value === "__UPSTREAM_TAIL__") {
+            sc.continue_from = "prev";
+            delete sc.chunks[0].anchor;
+          } else if (ci === 0 && fld === "anchor" && el.value === "__SCENE_START__") {
+            delete sc.continue_from;
+            delete sc.chunks[0].anchor;
+          } else if (el.value) {
+            sc.chunks[ci][fld] = el.value;
+          } else {
+            delete sc.chunks[ci][fld];
+          }
           _dirty();
           _renderIntoHost(sc);
           return;
         } else sc.chunks[ci][fld] = el.value;
         _dirty();
+        _applyChunkStatusesToDom(host, sc, _findSceneQueueItem(sc.id));
       });
     });
 
@@ -412,7 +512,7 @@
     const isLive = Boolean(liveSceneChunk && String(liveSceneChunk.chunk_id || "").toLowerCase() === cidL)
       || Boolean(!liveSceneChunk && st?.rendering && qMatch?.status !== "completed" && qp?.status !== "rendered");
     const liveCh = isLive ? (liveSceneChunk || st) : null;
-    const isRendered = Boolean(!isLive && (qp?.status === "rendered" || st?.rendered));
+    const isRendered = Boolean(!isLive && !st?.dirty && (qp ? (qp.status === "rendered" && st?.rendered !== false) : st?.rendered));
     const frames = st?.frames || qp?.frames || 0;
     if (isLive) {
       const pctNum = (liveCh?.pct != null && !Number.isNaN(Number(liveCh.pct))) ? Number(liveCh.pct) : null;
@@ -443,7 +543,7 @@
   function _applyChunkStatusesToDom(host, sc, qMatch) {
     if (!host || !sc) return;
     const stChunks = (_chunkStatus && _chunkStatus.scene_id === sc.id && Array.isArray(_chunkStatus.chunks)) ? _chunkStatus.chunks : [];
-    const stByIdLower = Object.fromEntries(stChunks.map((c) => [String(c.id || "").toLowerCase(), c]));
+    const stByIdLower = _effectiveChunkStMap(sc, Object.fromEntries(stChunks.map((c) => [String(c.id || "").toLowerCase(), c])));
     const qpById = Object.fromEntries((qMatch?.chunks_progress || []).map((p) => [String(p.id || "").toLowerCase(), p]));
     const liveSceneChunk = _resolveSceneLiveChunk(sc, qMatch, qpById, stByIdLower);
     host.querySelectorAll("[data-chunk-card]").forEach((cardEl) => {
@@ -534,6 +634,20 @@
           _fetchChunkStatus(sc);
           window.loadProjectQueue?.(window.state.currentSlug);
         }
+      });
+    });
+
+    host.querySelectorAll(".btn-remove-chunk").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const cid = btn.dataset.chunkId || "";
+        const cidx = Number(btn.dataset.chunkIdx);
+        const res = await _postAction(sc, "remove", { chunk_id: cid, chunk_index: cidx });
+        if (!res) return;
+        const rem = Array.isArray(res.chunks) ? res.chunks.length : 0;
+        const msg = rem >= 2
+          ? `Removed ${cid.toUpperCase()} (${rem} chunks remain on ${sc.id}).`
+          : `Removed ${cid.toUpperCase()} and reverted ${sc.id} to single-clip rendering.`;
+        _applyProjectScenesUpdate(sc, res, `Remove ${cid.toUpperCase()} on ${sc.id}`, msg);
       });
     });
   }

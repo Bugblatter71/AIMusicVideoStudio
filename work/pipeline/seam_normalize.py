@@ -659,10 +659,13 @@ def apply_scene_color_discipline(
         return False
     is_mono = bool(filters_cfg.get("monochrome") or filters_cfg.get("greyscale"))
     crt_cfg = filters_cfg.get("selective_color_crt")
-    if not is_mono and not crt_cfg:
+    plasma_cfg = filters_cfg.get("metropolis_plasma")
+    has_plasma = isinstance(plasma_cfg, dict) and bool(plasma_cfg.get("enabled", True))
+    if not is_mono and not crt_cfg and not has_plasma:
         return False
 
     tmp_out = out_mp4.with_name(f".colordisc_{os.getpid()}_{out_mp4.name}")
+    did_any = False
     try:
         if is_mono:
             cmd = [
@@ -674,83 +677,19 @@ def apply_scene_color_discipline(
             res = subprocess.run(cmd, capture_output=True)
             if res.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 1000:
                 tmp_out.replace(out_mp4)
-                return True
-            tmp_out.unlink(missing_ok=True)
-            return False
+                did_any = True
+            else:
+                tmp_out.unlink(missing_ok=True)
+        elif crt_cfg:
+            from .crt_screen import apply_selective_color_crt_video
 
-        import cv2
-        import numpy as np
+            did_any = bool(apply_selective_color_crt_video(ffmpeg, out_mp4, crt_cfg, fps=fps))
 
-        cfg_d = crt_cfg if isinstance(crt_cfg, dict) else {}
-        start_sec = float(cfg_d.get("start_sec", 4.25))
-        start_f = max(0, round(start_sec * max(1.0, float(fps))))
+        if has_plasma:
+            from .metropolis_vfx import apply_metropolis_plasma_video
 
-        cap = cv2.VideoCapture(str(out_mp4))
-        W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        src_fps = float(cap.get(cv2.CAP_PROP_FPS) or fps or 24.0)
-        if W <= 0 or H <= 0:
-            cap.release()
-            return False
+            did_any = bool(apply_metropolis_plasma_video(ffmpeg, out_mp4, plasma_cfg, fps=fps)) or did_any
 
-        tmp_raw_v = out_mp4.with_name(f".crt_vid_{os.getpid()}_{out_mp4.name}")
-        proc = subprocess.Popen(
-            [
-                str(ffmpeg), "-y", "-v", "error",
-                "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H}", "-r", f"{src_fps:.4f}", "-i", "-",
-                "-i", str(out_mp4), "-map_metadata", "1",
-                "-map", "0:v:0", "-map", "1:a?",
-                "-c:v", "libx264", "-crf", "14", "-preset", "fast", "-pix_fmt", "yuv420p",
-                "-c:a", "copy", str(tmp_raw_v),
-            ],
-            stdin=subprocess.PIPE,
-        )
-        k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
-        k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        prev_center = (W * 0.5, H * 0.48)
-        fi = 0
-        while True:
-            ok, bgr = cap.read()
-            if not ok:
-                break
-            if fi >= start_f:
-                hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-                cand = ((hsv[:, :, 2] > 95) & (hsv[:, :, 1] > 22) & (hsv[:, :, 0] >= 10) & (hsv[:, :, 0] <= 135)).astype(np.uint8)
-                closed = cv2.morphologyEx(cand, cv2.MORPH_CLOSE, k_close)
-                num_lbl, labels, stats, centroids = cv2.connectedComponentsWithStats(closed, connectivity=8)
-                best_lbl, best_score = -1, -1.0
-                for lbl in range(1, num_lbl):
-                    area = stats[lbl, cv2.CC_STAT_AREA]
-                    if area < (W * H * 0.012):
-                        continue
-                    cx, cy = centroids[lbl]
-                    dist = ((cx - prev_center[0]) ** 2 + (cy - prev_center[1]) ** 2) ** 0.5
-                    sc_val = area - dist * 120.0
-                    if sc_val > best_score:
-                        best_score, best_lbl = sc_val, lbl
-                mask = np.zeros((H, W), dtype=np.uint8)
-                if best_lbl > 0:
-                    comp = (labels == best_lbl).astype(np.uint8) * 255
-                    cnts, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                    cv2.drawContours(mask, cnts, -1, 255, thickness=cv2.FILLED)
-                    mask = cv2.dilate(mask, k_dil)
-                    prev_center = tuple(centroids[best_lbl])
-                alpha = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (7, 7), 1.8)[:, :, None]
-                gray = cv2.cvtColor(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
-                bgr = (bgr.astype(np.float32) * alpha + gray.astype(np.float32) * (1.0 - alpha)).astype(np.uint8)
-            if proc.stdin:
-                proc.stdin.write(bgr.tobytes())
-            fi += 1
-        cap.release()
-        if proc.stdin:
-            proc.stdin.close()
-        rc = proc.wait()
-        if rc == 0 and tmp_raw_v.is_file() and tmp_raw_v.stat().st_size > 1000:
-            tmp_raw_v.replace(out_mp4)
-            return True
-        tmp_raw_v.unlink(missing_ok=True)
-        return False
-    except ImportError:
-        return False
+        return did_any
     finally:
         tmp_out.unlink(missing_ok=True)

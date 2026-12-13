@@ -9,36 +9,13 @@ from pathlib import Path
 from .context import ProjectContext, resolve_scene_padding
 from .duet_roi import apply_pass2_guide_and_roi, finalize_local_roi_pass2_output
 from .project_paths import relativize_task_paths
-from .media_utils import (
-    _file_sha256,
-    _sha256,
-    check_scene_render_coverage,
-    probe_video_dimensions,
-    render_settings_of,
-    resolve_rendered_clip_path,
-    settings_change_reason,
-)
-from .prompts import (
-    compile_modular_scene_prompt,
-    expand_variables,
-    extract_anchor_id,
-    resolve_marker_prompt,
-    resolve_scene_refs,
-)
+from .media_utils import _file_sha256, _sha256, check_scene_render_coverage, probe_video_dimensions, render_settings_of, resolve_rendered_clip_path, settings_change_reason
+from .prompts import compile_modular_scene_prompt, expand_variables, extract_anchor_id, resolve_marker_prompt, resolve_scene_refs
 from .stage1_anchors import match_anchor_id
 from .stage3_master import assemble_progressive_master
-from .takes import (
-    after_scene_render,
-    before_scene_render,
-    restore_previous_active_take_if_missing,
-)
-from .stage2_hashes import (
-    _scene_id_matches,
-    match_scene_pass,
-    _stem_matches_legacy_render,
-    compute_project_task_hashes,
-    load_queue_backend_overrides,
-)
+from .takes import after_scene_render, before_scene_render, load_takes_manifest, restore_previous_active_take_if_missing
+from .take_pins import is_pinned_take_current
+from .stage2_hashes import _scene_id_matches, match_scene_pass, _stem_matches_legacy_render, compute_project_task_hashes, detect_extra_scene_staleness, has_chunk_anchor_in_regen, load_queue_backend_overrides
 from .upscale import run_chained_ai_refiners
 from .wgp_bridge import (
     LazyWgpSession,
@@ -76,6 +53,7 @@ def run_stage2_scenes(
     anchor_hashes = state.setdefault("anchors", {})
     task_hashes = state.setdefault("tasks", {})
     settings_store = state.setdefault("task_settings", {})
+    manifest_scenes = (load_takes_manifest(ctx.project_dir) or {}).get("scenes", {})
     q_overrides = load_queue_backend_overrides(ctx, force_scenes=force_scenes) if no_queue_sync else {}
     project_task_hashes = compute_project_task_hashes(ctx, backend_overrides=q_overrides or None)
 
@@ -101,10 +79,11 @@ def run_stage2_scenes(
             aid_end_cand, a_end_p = ctx.resolve_anchor_path(sc.get("anchor_end"))
             if a_end_p.exists():
                 aid_end, anchor_end_path = aid_end_cand, a_end_p
+        chunk_regen_aid = has_chunk_anchor_in_regen(ctx, sc, regenerated_anchors) if cascade_anchors else ""
         anchor_was_regen = cascade_anchors and (
-            anchor_fn in regenerated_anchors
-            or aid in regenerated_anchors
+            anchor_fn in regenerated_anchors or aid in regenerated_anchors
             or (anchor_end_path is not None and (anchor_end_path.name in regenerated_anchors or aid_end in regenerated_anchors))
+            or bool(chunk_regen_aid)
         )
         head_pad, tail_pad = ctx.get_scene_render_padding(sc)
         has_custom_pad = any(sc.get(k) is not None for k in ("render_pad_start", "render_pad_end", "pad_start", "pad_end", "render_overlap", "head_overlap", "tail_overlap"))
@@ -192,6 +171,12 @@ def run_stage2_scenes(
             c_vsrc, c_ov, frames, wav_path, c_meta = prepare_inter_scene_task_args(
                 ctx, sc, vrspec, target_render_start, frames, stem_key, mode, wav_path
             )
+            from .crt_screen import resolve_dynamic_crt_anchor_end
+            eff_end_path = (
+                anchor_end_path
+                if (sc.get("chunks") or anchor_end_path is None)
+                else (resolve_dynamic_crt_anchor_end(ctx, sc, anchor_end_path, anchor_start=anchor_path, overlap_frames=(c_ov or 18)) or anchor_end_path)
+            )
             t_dict = ctx.make_video_task(
                 output_filename=out_name,
                 prompt=prompt_for_task,
@@ -201,7 +186,7 @@ def run_stage2_scenes(
                 audio_path=wav_path,
                 rspec=vrspec,
                 image_refs=ctx.resolve_scene_image_refs(sc, raw_prompt),
-                image_end=anchor_end_path,
+                image_end=eff_end_path,
                 sc=sc,
                 pass_num=None,
                 video_source=c_vsrc,
@@ -250,26 +235,32 @@ def run_stage2_scenes(
                     or (anchor_end_path is not None and anchor_end_path.exists() and out_mp4.stat().st_mtime < anchor_end_path.stat().st_mtime)
                 )
                 settings_reason = settings_change_reason(ctx.ffmpeg, settings_store, out_name, t_dict, out_mp4, file_exists)
+                extra_reason = detect_extra_scene_staleness(ctx, sc, out_name, out_mp4, pass_num=None, stored_anchor_hashes=state.get("anchor_file_hashes"), check_settings=False, backend=str(t_dict.get("_backend") or "")) if file_exists else None
+                pin_ok = bool(file_exists and not anchor_was_regen and is_pinned_take_current(manifest_scenes.get(sid), None, valid_hashes, cur_sc=sc, disk_anchor_hashes=state.get("anchor_file_hashes"), ctx=ctx))
 
                 if forced:
                     needs_render, reason = True, "FORCED"
                 elif not file_exists:
                     needs_render, reason = True, "MISSING FILE"
                 elif anchor_was_regen:
-                    needs_render, reason = True, f"ANCHOR {aid} UPDATED"
+                    needs_render, reason = True, f"ANCHOR {chunk_regen_aid or aid} UPDATED"
                 elif anchor_newer:
                     needs_render, reason = True, f"ANCHOR {aid} NEWER ON DISK"
+                elif pin_ok:
+                    needs_render, reason = False, "UP-TO-DATE (RESTORED TAKE)"
                 elif settings_reason:
                     needs_render, reason = True, settings_reason
                 elif changed:
                     needs_render, reason = True, "PROMPT/SEED/RENDERER/ANCHOR EDITED"
+                elif extra_reason:
+                    needs_render, reason = True, extra_reason
                 elif not is_covered:
                     r_str = f"[{rendered_start:.2f}, {rendered_end:.2f}]" if rendered_start is not None else "none"
                     needs_render, reason = True, f"TIMELINE EXCEEDS RENDER ([{req_start:.2f}, {req_end:.2f}] not covered by {r_str})"
                 else:
                     needs_render, reason = False, "UP-TO-DATE (COVERED BY RENDER)"
 
-                if not needs_render:
+                if not needs_render and not pin_ok:
                     task_hashes[out_name] = t_hash
                     settings_store[out_name] = render_settings_of(t_dict, base_dir=ctx.project_dir)
 
@@ -443,6 +434,10 @@ def run_stage2_scenes(
                 p1_newer_than_p2 = ex_p1 and ex_p2 and (mp4_p2.stat().st_mtime < mp4_p1.stat().st_mtime)
                 set_p1 = settings_change_reason(ctx.ffmpeg, settings_store, out_p1, t_p1, mp4_p1, ex_p1)
                 set_p2 = settings_change_reason(ctx.ffmpeg, settings_store, out_p2, t_p2, mp4_p2, ex_p2)
+                ext_p1 = detect_extra_scene_staleness(ctx, sc, out_p1, mp4_p1, pass_num=1, stored_anchor_hashes=state.get("anchor_file_hashes"), check_chunks=False, check_settings=False) if ex_p1 else None
+                ext_p2 = detect_extra_scene_staleness(ctx, sc, out_p2, mp4_p2, pass_num=2, stored_anchor_hashes=state.get("anchor_file_hashes"), check_chunks=False, check_settings=False) if ex_p2 else None
+                pin_p1 = bool(ex_p1 and not anchor_was_regen and is_pinned_take_current(manifest_scenes.get(sid), 1, valid_p1, cur_sc=sc, disk_anchor_hashes=state.get("anchor_file_hashes"), ctx=ctx))
+                pin_p2 = bool(ex_p2 and not anchor_was_regen and is_pinned_take_current(manifest_scenes.get(sid), 2, valid_p2, cur_sc=sc, disk_anchor_hashes=state.get("anchor_file_hashes"), ctx=ctx))
 
                 if force_p1:
                     nr_p1, r_p1 = True, "FORCED"
@@ -452,10 +447,14 @@ def run_stage2_scenes(
                     nr_p1, r_p1 = True, f"ANCHOR {aid} UPDATED"
                 elif anchor_newer_p1:
                     nr_p1, r_p1 = True, f"ANCHOR {aid} NEWER ON DISK"
+                elif pin_p1:
+                    nr_p1, r_p1 = False, "UP-TO-DATE (RESTORED TAKE)"
                 elif set_p1:
                     nr_p1, r_p1 = True, set_p1
                 elif chg_p1:
                     nr_p1, r_p1 = True, "PASS 1 (prompt_m/seed_m) EDITED"
+                elif ext_p1:
+                    nr_p1, r_p1 = True, ext_p1
                 elif not cov_p1:
                     r_str = f"[{r_start_p1:.2f}, {r_end_p1:.2f}]" if r_start_p1 is not None else "none"
                     nr_p1, r_p1 = True, f"TIMELINE EXCEEDS RENDER ([{req_start:.2f}, {req_end:.2f}] not covered by {r_str})"
@@ -475,20 +474,24 @@ def run_stage2_scenes(
                     nr_p2, r_p2 = True, f"ANCHOR {aid} NEWER ON DISK"
                 elif p1_newer_than_p2:
                     nr_p2, r_p2 = True, "PASS 1 NEWER ON DISK"
+                elif pin_p2:
+                    nr_p2, r_p2 = False, "UP-TO-DATE (RESTORED TAKE)"
                 elif set_p2:
                     nr_p2, r_p2 = True, set_p2
                 elif chg_p2:
                     nr_p2, r_p2 = True, "PASS 2 (prompt_f/seed_f/split_x) EDITED"
+                elif ext_p2:
+                    nr_p2, r_p2 = True, ext_p2
                 elif not cov_p2:
                     r_str = f"[{r_start_p2:.2f}, {r_end_p2:.2f}]" if r_start_p2 is not None else "none"
                     nr_p2, r_p2 = True, f"TIMELINE EXCEEDS RENDER ([{start:.2f}, {end:.2f}] not covered by {r_str})"
                 else:
                     nr_p2, r_p2 = False, "UP-TO-DATE (COVERED BY RENDER)"
 
-                if not nr_p1:
+                if not nr_p1 and not pin_p1:
                     task_hashes[out_p1] = h_p1
                     settings_store[out_p1] = render_settings_of(t_p1, base_dir=ctx.project_dir)
-                if not nr_p2:
+                if not nr_p2 and not pin_p2:
                     task_hashes[out_p2] = h_p2
                     settings_store[out_p2] = render_settings_of(t_p2, base_dir=ctx.project_dir)
 
@@ -620,13 +623,14 @@ def run_stage2_scenes(
 
         if dummy_render:
             t0 = time.time()
+            dummy_b = str(t.get("_backend") or t.get("backend") or "local").strip().lower()
             print(
                 f"  [{idx:02d}/{len(all_tasks)}] [DUMMY] Simulating render for {out_mp4.name} [{reason}] "
                 f"({t.get('video_length')}f, {t.get('resolution')})...",
                 flush=True,
             )
             print(
-                f"[QUEUE_ACTIVE] {json.dumps({'idx': idx, 'total': len(all_tasks), 'filename': out_mp4.name, 'reason': reason, 'model': t.get('model_type'), 'frames': t.get('video_length'), 'resolution': t.get('resolution')})}",
+                f"[QUEUE_ACTIVE] {json.dumps({'idx': idx, 'total': len(all_tasks), 'filename': out_mp4.name, 'reason': reason, 'model': t.get('model_type'), 'frames': t.get('video_length'), 'resolution': t.get('resolution'), 'backend': dummy_b})}",
                 flush=True,
             )
             queue_summary[idx - 1]["status"] = "rendering"
@@ -634,7 +638,6 @@ def run_stage2_scenes(
                 queue_summary[idx - 1].pop(k, None)
             _sync_queue()
             before_scene_render(ctx, sc_obj, out_name, out_mp4, state)
-            dummy_b = str(t.get("_backend") or t.get("backend") or "local").strip().lower()
             write_engine_status(
                 ctx,
                 {
@@ -680,6 +683,7 @@ def run_stage2_scenes(
                 prog = {
                     "idx": idx,
                     "filename": out_mp4.name,
+                    "backend": dummy_b,
                     "phase": "Sampling",
                     "raw_phase": "Sampling",
                     "status_text": f"Sampling {step}/{total_dummy_steps}",
@@ -773,7 +777,7 @@ def run_stage2_scenes(
             if pass_num == 2 and sid in fresh_p1_guides and fresh_p1_guides[sid][0].is_file():
                 exec_task["video_guide"] = str(fresh_p1_guides[sid][0])
                 t["parent_p1_task_hash"] = fresh_p1_guides[sid][1]
-            exec_task, roi_meta = apply_pass2_guide_and_roi(ctx, sc_obj, pass_num, exec_task, task_backend)
+            exec_task, roi_meta = apply_pass2_guide_and_roi(ctx, sc_obj, pass_num, exec_task, "local" if task_backend == "remote_wgp" else task_backend)
             res, was_cancelled, t0 = execute_wgp_job(
                 ctx=ctx, session=session, task_cfg=exec_task, idx=idx, total=len(all_tasks),
                 filename=out_mp4.name, stage="scene", reason=reason, model=str(t.get("model_type") or ""),

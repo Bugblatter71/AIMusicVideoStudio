@@ -21,9 +21,9 @@ except ImportError:
         resolve_project_dirs = None
         resolve_queue_file = None
 
-ENGINES: tuple[str, ...] = ("local", "fal", "minimax")
-ENGINE_LABELS: dict[str, str] = {"local": "Local", "fal": "fal.ai", "minimax": "MiniMax"}
-MAX_PARALLEL_BOUNDS: dict[str, tuple[int, int]] = {"local": (1, 1), "fal": (1, 40), "minimax": (1, 30)}
+ENGINES: tuple[str, ...] = ("local", "remote_wgp", "fal", "minimax")
+ENGINE_LABELS: dict[str, str] = {"local": "Local", "remote_wgp": "Remote GPU", "fal": "fal.ai", "minimax": "MiniMax"}
+MAX_PARALLEL_BOUNDS: dict[str, tuple[int, int]] = {"local": (1, 1), "remote_wgp": (1, 1), "fal": (1, 40), "minimax": (1, 30)}
 
 
 def norm_engine(raw: str | None) -> str:
@@ -32,6 +32,8 @@ def norm_engine(raw: str | None) -> str:
         return "fal"
     if b in ("minimax", "minimax_api", "hailuo", "platform.minimax.io"):
         return "minimax"
+    if b in ("remote_wgp", "remote", "remote_gpu"):
+        return "remote_wgp"
     return "local"
 
 
@@ -165,14 +167,42 @@ def read_project_task_statuses(srv, slug: str | None) -> dict[tuple[str, str], d
     return res
 
 
+def _rwgp_helpers():
+    try:
+        from . import server_remote_wgp as srw
+        return srw
+    except ImportError:
+        try:
+            from work.ui import server_remote_wgp as srw
+            return srw
+        except ImportError:
+            import server_remote_wgp as srw  # type: ignore
+            return srw
+
+
 def _iter_eligible_items(items: list[dict], backend: str, srv):
     target_b = norm_engine(backend)
     done_set = getattr(srv, "_session_completed_hashes", None) or set()
+    rwgp_mod = _rwgp_helpers() if target_b == "remote_wgp" else None
+    rwgp_excl = getattr(srv, "_remote_wgp_excluded_stems", None) if target_b == "remote_wgp" else None
     by_sid_p1: dict[str, dict] = {}
     pending_by_sid: set[str] = set()
+    pending_anchors: set[str] = set()
+    rendering_anchor_ids: set[str] = set()
+    any_char_rendering = False
     for x in items:
+        st_x = x.get("status")
+        if x.get("stage") == "anchor":
+            aid_k = str(x.get("anchor_id") or x.get("scene_id") or "").strip().upper()
+            if st_x in ("queued", "rendering") and aid_k and not aid_k.startswith("CHAR:"):
+                pending_anchors.add(aid_k)
+            if st_x == "rendering" and aid_k:
+                rendering_anchor_ids.add(aid_k)
+                if aid_k.startswith("CHAR:"):
+                    any_char_rendering = True
+            continue
         sid_k = str(x.get("scene_id") or srv.derive_scene_id(x.get("output_filename", "")) or "").strip().upper()
-        if sid_k and (x.get("status") in ("queued", "rendering") or x.get("needs_render")):
+        if sid_k and (st_x in ("queued", "rendering", "failed") or x.get("needs_render")):
             pending_by_sid.add(sid_k)
         if x.get("pass") == 1 and sid_k:
             by_sid_p1[sid_k] = x
@@ -180,24 +210,44 @@ def _iter_eligible_items(items: list[dict], backend: str, srv):
     for idx, itm in enumerate(items):
         if itm.get("status") != "queued" or not itm.get("needs_render"):
             continue
-        if effective_item_backend(itm) != target_b:
+        eff_b = effective_item_backend(itm)
+        if target_b == "remote_wgp":
+            if not rwgp_mod.is_item_eligible_for_remote_wgp(itm, eff_b, excluded_stems=rwgp_excl):
+                continue
+        elif eff_b != target_b:
             continue
         done_k = (itm.get("output_filename", ""), str(itm.get("task_hash") or ""))
         r_str = str(itm.get("reason") or "")
         if done_k[0] and done_k in done_set and "FORCED" not in r_str and not r_str.startswith("TARGETED"):
             continue
-        up_sid = str(itm.get("continue_from") or "").strip().upper()
-        if up_sid and up_sid in pending_by_sid:
-            continue
-        if itm.get("pass") == 2:
-            sid_k = str(itm.get("scene_id") or srv.derive_scene_id(itm.get("output_filename", "")) or "").strip().upper()
-            p1 = by_sid_p1.get(sid_k)
-            if p1 is not None and (p1.get("status") in ("queued", "rendering", "failed") or p1.get("needs_render")):
+        if itm.get("stage") == "anchor":
+            aid_k = str(itm.get("anchor_id") or itm.get("scene_id") or "").strip().upper()
+            if (aid_k.startswith("CHAR:") and any_char_rendering) or (aid_k and aid_k in rendering_anchor_ids):
                 continue
+        else:
+            if pending_anchors:
+                a1 = str(itm.get("anchor_id") or "").strip().upper()
+                a2 = str(itm.get("anchor_end_id") or "").strip().upper()
+                if (a1 and a1 in pending_anchors) or (a2 and a2 in pending_anchors):
+                    continue
+            up_sid = str(itm.get("continue_from") or "").strip().upper()
+            if up_sid and up_sid in pending_by_sid:
+                continue
+            if itm.get("pass") == 2:
+                sid_k = str(itm.get("scene_id") or srv.derive_scene_id(itm.get("output_filename", "")) or "").strip().upper()
+                p1 = by_sid_p1.get(sid_k)
+                if p1 is not None and (p1.get("status") in ("queued", "rendering", "failed") or p1.get("needs_render")):
+                    continue
         yield idx, itm
 
 
 def pick_next_eligible_item(items: list[dict], backend: str, srv) -> tuple[int | None, dict | None]:
+    if norm_engine(backend) == "remote_wgp":
+        cands = list(_iter_eligible_items(items, backend, srv))
+        if not cands:
+            return None, None
+        rwgp_mod = _rwgp_helpers()
+        return min(cands, key=lambda pair: rwgp_mod.rank_remote_wgp_candidate(pair[1], pair[0], effective_item_backend(pair[1])))
     return next(_iter_eligible_items(items, backend, srv), (None, None))
 
 
@@ -231,7 +281,7 @@ def emit_process_line(srv, raw_clean: str, engine_tag: str | None = None) -> Non
         if prefix:
             srv.broadcast_log(f"[{ENGINE_LABELS[norm_engine(engine_tag)]}] {prefix}" if engine_tag else prefix)
         srv.broadcast_log(_inject_backend_on_queue_tag(raw_clean[q_idx:], norm_engine(engine_tag)) if engine_tag else raw_clean[q_idx:])
-    elif engine_tag and raw_clean and not raw_clean.startswith(("[Studio UI", "[Local]", "[fal.ai]", "[MiniMax]")):
+    elif engine_tag and raw_clean and not raw_clean.startswith(("[Studio UI", "[Local]", "[Remote GPU]", "[fal.ai]", "[MiniMax]")):
         srv.broadcast_log(f"[{ENGINE_LABELS[norm_engine(engine_tag)]}] {raw_clean}")
     else:
         srv.broadcast_log(raw_clean)
@@ -270,6 +320,8 @@ def parse_valid_engine(raw: str | None) -> str | None:
     val = raw.strip().lower()
     if val in ("local", "wgp", "wan2gp"):
         return "local"
+    if val in ("remote_wgp", "remote", "remote_gpu"):
+        return "remote_wgp"
     if val in ("fal", "fal.ai", "falai"):
         return "fal"
     if val in ("minimax", "minimax_api", "minimax-api"):
@@ -277,11 +329,20 @@ def parse_valid_engine(raw: str | None) -> str | None:
     return None
 
 
-def is_fresh_render_status(st: dict | None, ttl: float = 900.0) -> bool:
-    """Returns True if status payload looks non-stale (age <= ttl when timestamp present)."""
+def is_fresh_render_status(st: dict | None, ttl: float = 900.0, srv=None) -> bool:
+    """Returns True if status payload looks non-stale (age <= ttl and not from before server boot while idle)."""
     if not isinstance(st, dict):
         return False
     ts = st.get("updated_at") or st.get("timestamp")
+    if srv is not None and not getattr(srv, "queue_worker_active", False) and not getattr(srv, "local_adhoc_busy", False):
+        boot_ts = float(getattr(srv, "_boot_started_at", 0.0) or 0.0)
+        chk_ts = ts if ts is not None else st.get("started_at")
+        if boot_ts > 0.0 and chk_ts is not None:
+            try:
+                if float(chk_ts) < (boot_ts - 1.0):
+                    return False
+            except Exception:
+                pass
     if ts is None:
         return True
     try:
@@ -325,9 +386,9 @@ def save_persisted_max_parallel(mp: dict[str, int], proj_dir: Path | None = None
 def cleanup_after_kill(srv, active_proj: str, targets: tuple[str, ...], target_b: str | None, target_stem: str, killed_stems: list[tuple[str, str]], still_running: bool, still_active_stems: set[str]) -> None:
     """Updates queue items and per-task/per-engine status JSONs after user stop/kill."""
     try:
-        from work.ui import server_workers as _sw
+        from . import server_workers as _sw
     except ImportError:
-        try: from ui import server_workers as _sw
+        try: from work.ui import server_workers as _sw
         except ImportError: import server_workers as _sw
     try:
         p_dir = srv.PROJECTS_DIR / active_proj
@@ -339,7 +400,8 @@ def cleanup_after_kill(srv, active_proj: str, targets: tuple[str, ...], target_b
                     if q_it.get("status") != "rendering":
                         continue
                     it_stem = clean_task_stem(q_it.get("output_filename") or q_it.get("filename"))
-                    match = (it_stem == target_stem) if target_stem else ((target_b is None or effective_item_backend(q_it) == target_b) and (it_stem not in still_active_stems))
+                    run_b = norm_engine(q_it.get("active_backend") or effective_item_backend(q_it))
+                    match = (it_stem == target_stem) if target_stem else ((target_b is None or run_b == target_b) and (it_stem not in still_active_stems))
                     if match:
                         if target_stem:
                             q_it.update({"status": "skipped", "needs_render": False, "reason": "STOPPED BY USER"})
@@ -449,7 +511,7 @@ def set_queue_item_backend_override(srv, slug: str, item_id: str, backend_overri
     """Sets or clears a queue pass's per-item backend_override and wakes engines if active."""
     raw_b = str(backend_override or "").strip().lower()
     if raw_b and raw_b not in ENGINES:
-        raise ValueError(f"Unsupported engine '{backend_override}'. Must be '', 'local', 'fal', or 'minimax'.")
+        raise ValueError(f"Unsupported engine '{backend_override}'. Must be '', 'local', 'remote_wgp', 'fal', or 'minimax'.")
     proj_dir = srv.PROJECTS_DIR / slug
     q_file = _q_file(proj_dir)
     with srv.queue_file_lock:
@@ -490,6 +552,8 @@ def reset_session_blocks_for_items(srv, items: list[dict] | None, *, clear_faile
                 done_set.discard(k)
         if clear_failed and isinstance(failed_set, set):
             failed_set.discard(effective_item_backend(it))
+    if clear_failed and getattr(srv, "_remote_wgp_excluded_stems", None):
+        _rwgp_helpers().clear_remote_excluded_stems(srv, items)
 
 
 def requeue_failed_items(srv, slug: str, enabled_map: dict | None = None) -> list[dict]:
@@ -498,6 +562,9 @@ def requeue_failed_items(srv, slug: str, enabled_map: dict | None = None) -> lis
     q_file = _q_file(p_dir)
     if not q_file.is_file():
         return []
+    rwgp_on = isinstance(enabled_map, dict) and bool(enabled_map.get("remote_wgp"))
+    rwgp_mod = _rwgp_helpers() if rwgp_on else None
+    rwgp_excl = getattr(srv, "_remote_wgp_excluded_stems", None) if rwgp_on else None
     with srv.queue_file_lock:
         items = read_queue_json_locked(srv, q_file)
         retried: list[dict] = []
@@ -506,7 +573,8 @@ def requeue_failed_items(srv, slug: str, enabled_map: dict | None = None) -> lis
                 continue
             b = effective_item_backend(it)
             if isinstance(enabled_map, dict) and not enabled_map.get(b, True):
-                continue
+                if not (rwgp_on and b == "local" and rwgp_mod.is_item_eligible_for_remote_wgp(it, b, excluded_stems=rwgp_excl)):
+                    continue
             it.update({"status": "queued", "needs_render": True, "reason": "RETRY"})
             retried.append(it)
         if retried:
@@ -515,7 +583,10 @@ def requeue_failed_items(srv, slug: str, enabled_map: dict | None = None) -> lis
         return items
 
 
-_OOM_MARKERS = ("out of memory", "outofmemoryerror", "cudaerrormemoryallocation", "allocation on device")
+_OOM_MARKERS = (
+    "out of memory", "outofmemoryerror", "cudaerrormemoryallocation",
+    "allocation on device", "unsufficient vram", "insufficient vram", "not enough vram",
+)
 
 
 def is_oom_failure(srv, proj_dir: Path, backend: str, out_fn: str, attempt_t0: float = 0.0, min_log_idx: int = 0) -> bool:
@@ -559,9 +630,9 @@ def execute_slot_task_with_oom_retry(
 ) -> int:
     """Runs a slot task once, and for Local CUDA OOM crashes waits briefly and retries once in a fresh subprocess."""
     try:
-        from work.ui import server_workers as sw
+        from . import server_workers as sw
     except ImportError:
-        try: from ui import server_workers as sw
+        try: from work.ui import server_workers as sw
         except ImportError: import server_workers as sw
     max_retries = max(0, int(getattr(srv, "local_oom_retries", 1))) if backend == "local" else 0
     delay_s = max(0.0, float(getattr(srv, "oom_retry_delay_s", 3.0)))
@@ -594,6 +665,13 @@ def execute_slot_task_with_oom_retry(
             break
         if hasattr(srv, "broadcast_log"):
             srv.broadcast_log(f"[Studio UI Queue] [{ENGINE_LABELS.get(backend, backend)}] CUDA out of memory on {out_fn}; restarting local engine in {delay_s:.1f}s (retry {attempt + 1}/{max_retries})...")
+        if getattr(srv, "use_local_wgp_daemon", False) and not getattr(srv, "dummy_render_mode", False):
+            try:
+                try: from . import server_local_daemon as sld
+                except ImportError: import server_local_daemon as sld
+                sld.restart_local_wgp_daemon(srv)
+            except Exception:
+                pass
         dl = time.time() + delay_s
         while time.time() < dl:
             with srv.render_lock:
@@ -628,7 +706,7 @@ def write_starting_slot_status(proj_dir: Path, backend: str, out_fn: str, starte
         "filename": fn, "output_filename": stem, "reason": reason,
         "model": model, "frames": frames, "resolution": resolution,
         "phase": "starting", "raw_phase": "Initializing engine...", "status_text": "Initializing engine...",
-        "step": None, "total_steps": None, "pct": 0.0 if b == "local" else None,
+        "step": None, "total_steps": None, "pct": 0.0 if b in ("local", "remote_wgp") else None,
         "window_index": None, "window_count": None, "started_at": round(float(started_at), 3),
         "updated_at": round(time.time(), 3), "error": None,
     }
@@ -666,20 +744,20 @@ def mark_task_completed_status(proj_dir: Path, b: str, out_fn: str, elapsed: flo
 
 _TRANSIENT_RENDER_KEYS = (
     "pct", "phase", "raw_phase", "status_text", "step", "total_steps",
-    "window_index", "window_count", "window_pct", "started_at",
+    "window_index", "window_count", "window_pct", "started_at", "active_backend",
     "estimated_remaining_seconds", "estimated_remaining_str",
 )
 
 
 def dedupe_rendering_queue_items(items: list[dict], active_eng_map: dict | None = None, live_eng: dict | None = None, keep_stem: str | None = None) -> None:
-    """Ensures at most one task per single-slot engine (local) renders at once and Pass 1 never stays 'rendering' when Pass 2 is rendering."""
+    """Ensures at most one task per single-slot engine (local, remote_wgp) renders at once and Pass 1 never stays 'rendering' when Pass 2 is rendering."""
     if not isinstance(items, list) or not items:
         return
     p2_ren_sids = {
         str(it.get("scene_id") or clean_task_stem(it.get("output_filename") or "").split("_")[0]).upper()
         for it in items if isinstance(it, dict) and it.get("pass") == 2 and it.get("status") == "rendering"
     }
-    local_ren: list[dict] = []
+    by_single_slot: dict[str, list[dict]] = {"local": [], "remote_wgp": []}
     for it in items:
         if not isinstance(it, dict) or it.get("status") != "rendering":
             continue
@@ -690,28 +768,32 @@ def dedupe_rendering_queue_items(items: list[dict], active_eng_map: dict | None 
             for k in _TRANSIENT_RENDER_KEYS:
                 it.pop(k, None)
             continue
-        if effective_item_backend(it) == "local":
-            local_ren.append(it)
-    if len(local_ren) <= 1:
-        return
-    k_stem = clean_task_stem(keep_stem) if keep_stem else ""
-    if not k_stem and isinstance(active_eng_map, dict):
-        for b_st in active_eng_map.values():
-            if isinstance(b_st, dict) and norm_engine(b_st.get("backend")) == "local":
-                cand = clean_task_stem(b_st.get("output_filename") or b_st.get("filename"))
-                if cand and any(clean_task_stem(x.get("output_filename") or x.get("filename")) == cand for x in local_ren):
-                    k_stem = cand
-                    break
-    if not k_stem and isinstance(live_eng, dict) and norm_engine(live_eng.get("backend")) == "local":
-        k_stem = clean_task_stem(live_eng.get("output_filename") or live_eng.get("filename"))
-    keeper = next((x for x in local_ren if k_stem and clean_task_stem(x.get("output_filename") or x.get("filename")) == k_stem), None)
-    if keeper is None:
-        keeper = max(local_ren, key=lambda x: (float(x.get("started_at") or 0), int(x.get("pass") or 0), int(x.get("idx") or 0)))
-    for x in local_ren:
-        if x is not keeper:
-            x["status"] = "completed" if x.get("needs_render") is False else "queued"
-            for k in _TRANSIENT_RENDER_KEYS:
-                x.pop(k, None)
+        eng_hit = (active_eng_map.get(it.get("output_filename")) or active_eng_map.get(it.get("filename"))) if isinstance(active_eng_map, dict) else None
+        run_b = norm_engine((eng_hit.get("backend") if isinstance(eng_hit, dict) else None) or it.get("active_backend") or effective_item_backend(it))
+        if run_b in by_single_slot:
+            by_single_slot[run_b].append(it)
+    for slot_b, group in by_single_slot.items():
+        if len(group) <= 1:
+            continue
+        k_stem = clean_task_stem(keep_stem) if keep_stem else ""
+        if not any(clean_task_stem(x.get("output_filename") or x.get("filename")) == k_stem for x in group):
+            k_stem = ""
+        if not k_stem and isinstance(active_eng_map, dict):
+            for b_st in active_eng_map.values():
+                if isinstance(b_st, dict) and norm_engine(b_st.get("backend")) == slot_b:
+                    cand = clean_task_stem(b_st.get("output_filename") or b_st.get("filename"))
+                    if cand and any(clean_task_stem(x.get("output_filename") or x.get("filename")) == cand for x in group):
+                        k_stem = cand; break
+        if not k_stem and isinstance(live_eng, dict) and norm_engine(live_eng.get("backend")) == slot_b:
+            k_stem = clean_task_stem(live_eng.get("output_filename") or live_eng.get("filename"))
+        keeper = next((x for x in group if k_stem and clean_task_stem(x.get("output_filename") or x.get("filename")) == k_stem), None)
+        if keeper is None:
+            keeper = max(group, key=lambda x: (float(x.get("started_at") or 0), int(x.get("pass") or 0), int(x.get("idx") or 0)))
+        for x in group:
+            if x is not keeper:
+                x["status"] = "completed" if x.get("needs_render") is False else "queued"
+                for k in _TRANSIENT_RENDER_KEYS:
+                    x.pop(k, None)
 
 
 def collect_active_rendering_map(running_stems: set[str], local_slots: list[str], q_active: bool, per_tasks: dict, per_eng: dict, legacy_eng: dict | None, slots_items: list[tuple[str, dict]]) -> dict[str, dict]:

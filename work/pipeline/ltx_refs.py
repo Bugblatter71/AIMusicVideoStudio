@@ -101,6 +101,7 @@ def collect_ltx2_scene_refs(
     fallback_refs: list[Path | str] | None = None,
     max_refs: int = 6,
     exclude_paths: list[Path | str] | None = None,
+    ch: dict | None = None,
 ) -> list[Path]:
     """Collects deduplicated existing reference image Paths for LTX-2.5 MSR / Ingredients."""
     from .characters import find_prompt_entities
@@ -125,9 +126,15 @@ def collect_ltx2_scene_refs(
         seen.add(k)
         collected.append(p)
 
-    has_explicit_empty = isinstance(sc, dict) and "image_refs" in sc and isinstance(sc["image_refs"], list) and len(sc["image_refs"]) == 0
-    if isinstance(sc, dict) and isinstance(sc.get("image_refs"), list):
-        for r in sc["image_refs"]:
+    has_explicit_empty = (
+        (isinstance(ch, dict) and "image_refs" in ch and isinstance(ch["image_refs"], list) and len(ch["image_refs"]) == 0)
+        or (isinstance(sc, dict) and not (isinstance(ch, dict) and ch.get("image_refs")) and "image_refs" in sc and isinstance(sc["image_refs"], list) and len(sc["image_refs"]) == 0)
+    )
+    direct_src = (ch.get("image_refs") if (isinstance(ch, dict) and "image_refs" in ch) else None)
+    if direct_src is None and isinstance(sc, dict):
+        direct_src = sc.get("image_refs")
+    if isinstance(direct_src, list):
+        for r in direct_src:
             _add(r)
 
     if raw_prompt and tag_lookup:
@@ -368,6 +375,7 @@ def prepare_ltx2_msr_task(
     has_end: bool,
     video_guide: Path | None,
     video_mask: Path | None,
+    ch: dict | None = None,
 ) -> dict:
     """Configures a Wan2GP task dict strictly adhering to LTX-2.5 MSR validation constraints."""
     if video_guide and video_mask:
@@ -382,6 +390,7 @@ def prepare_ltx2_msr_task(
     subj_refs = collect_ltx2_scene_refs(
         ctx, sc, raw_prompt=raw_prompt, fallback_refs=image_refs, max_refs=4,
         exclude_paths=[start_file] if (use_start_as_bg and start_file) else None,
+        ch=ch,
     )
     remove_bg = resolve_msr_remove_bg_flag(ctx, sc, rspec, subj_refs)
 
@@ -423,6 +432,7 @@ def prepare_ltx2_ingredients_task(
     image_refs: list[Path | str] | None,
     video_guide: Path | None,
     video_mask: Path | None,
+    ch: dict | None = None,
 ) -> dict:
     """Composes 1-6 refs into a single white-background Ingredients sheet (disabled automatically on Pass 2 MVGA)."""
     task["remove_background_images_ref"] = 0
@@ -432,7 +442,7 @@ def prepare_ltx2_ingredients_task(
             task["video_prompt_type"] = str(task["video_prompt_type"]).replace("I", "")
         return task
 
-    refs = collect_ltx2_scene_refs(ctx, sc, raw_prompt=raw_prompt, fallback_refs=image_refs, max_refs=6)
+    refs = collect_ltx2_scene_refs(ctx, sc, raw_prompt=raw_prompt, fallback_refs=image_refs, max_refs=6, ch=ch)
     if not refs:
         task["video_prompt_type"] = ""
         task.pop("image_refs", None)
@@ -463,6 +473,7 @@ def apply_ltx2_ref_mode(
     has_end: bool,
     video_guide: Path | None,
     video_mask: Path | None,
+    ch: dict | None = None,
 ) -> dict:
     """Applies MSR or Ingredients reference formatting and prompt cleanup to an LTX-2.5 task."""
     task["prompt"] = clean_ltx2_ref_prompt(ctx, raw_prompt, has_end=has_end)
@@ -470,46 +481,85 @@ def apply_ltx2_ref_mode(
     if mode == "ltx2_msr":
         return prepare_ltx2_msr_task(
             ctx, task, rspec=rspec, sc=sc, raw_prompt=raw_prompt, image_start=image_start,
-            image_refs=image_refs, has_end=has_end, video_guide=video_guide, video_mask=video_mask,
+            image_refs=image_refs, has_end=has_end, video_guide=video_guide, video_mask=video_mask, ch=ch,
         )
     if mode == "ltx2_ingredients":
         return prepare_ltx2_ingredients_task(
             ctx, task, rspec=rspec, sc=sc, raw_prompt=raw_prompt, image_refs=image_refs,
-            video_guide=video_guide, video_mask=video_mask,
+            video_guide=video_guide, video_mask=video_mask, ch=ch,
         )
     return task
 
 
-def resolve_ltx2_hash_refs(ctx, sc: dict, vrspec: dict, raw_prompt: str, anchor_path: Path | None, pass_num: int | None = None) -> list[Path]:
+def resolve_ltx2_hash_refs(ctx, sc: dict, vrspec: dict, raw_prompt: str, anchor_path: Path | None, pass_num: int | None = None, ch: dict | None = None) -> list[Path]:
     """Resolves ordered reference file paths included in task hashing and queue staleness checks."""
     mode = get_video_ref_mode(vrspec)
     if pass_num == 2 and mode == "ltx2_ingredients":
         return []
-    fallback = ctx.resolve_scene_image_refs(sc, raw_prompt) if hasattr(ctx, "resolve_scene_image_refs") else None
+    fallback = ctx.resolve_chunk_image_refs(sc, ch, raw_prompt) if (ch and hasattr(ctx, "resolve_chunk_image_refs")) else (ctx.resolve_scene_image_refs(sc, raw_prompt) if hasattr(ctx, "resolve_scene_image_refs") else None)
     if mode == "ltx2_msr":
         use_bg = not (isinstance(sc, dict) and sc.get("msr_use_start_as_bg") is False)
         start_f = _existing_file_or_none(anchor_path)
-        subj = collect_ltx2_scene_refs(ctx, sc, raw_prompt=raw_prompt, fallback_refs=fallback, max_refs=4, exclude_paths=[start_f] if (use_bg and start_f) else None)
+        subj = collect_ltx2_scene_refs(ctx, sc, raw_prompt=raw_prompt, fallback_refs=fallback, max_refs=4, exclude_paths=[start_f] if (use_bg and start_f) else None, ch=ch)
         if use_bg and start_f and subj:
             return [start_f] + subj
         return subj or ([start_f] if (use_bg and start_f) else [])
     if mode == "ltx2_ingredients":
-        return collect_ltx2_scene_refs(ctx, sc, raw_prompt=raw_prompt, fallback_refs=fallback, max_refs=6)
+        return collect_ltx2_scene_refs(ctx, sc, raw_prompt=raw_prompt, fallback_refs=fallback, max_refs=6, ch=ch)
     return []
 
 
-def collect_scene_active_ref_paths(ctx, sc: dict, vrspec: dict, raw_prompt: str, pass_num: int | None = None) -> list[Path]:
-    """Unified queue-staleness ref resolver for H3 Ref2VA and LTX-2.5 ref workflows."""
+def collect_scene_active_ref_paths(ctx, sc: dict, vrspec: dict, raw_prompt: str, pass_num: int | None = None, ch: dict | None = None) -> list[Path]:
+    """Unified queue-staleness ref resolver for H3 Ref2VA (characters + explicit scene/chunk refs) and LTX-2.5."""
     from .fal_catalog import is_ref2va_spec
-    from .prompts import resolve_scene_refs
+    from .prompts import expand_variables, resolve_explicit_image_refs, resolve_ref2va_task_inputs
 
     if is_ltx2_ref_spec(vrspec):
         anc_p = None
-        if sc.get("anchor"):
-            _, anc_p = ctx.resolve_anchor_path(sc.get("anchor"))
-        return resolve_ltx2_hash_refs(ctx, sc, vrspec, raw_prompt, anc_p, pass_num=pass_num)
-    if is_ref2va_spec(vrspec):
-        cand_refs = ctx.resolve_scene_image_refs(sc, raw_prompt)
-        resolved, _ = resolve_scene_refs(raw_prompt, cand_refs)
+        src_anc = (ch.get("anchor") if isinstance(ch, dict) and ch.get("anchor") else None) or sc.get("anchor")
+        if src_anc:
+            _, anc_p = ctx.resolve_anchor_path(src_anc)
+        return resolve_ltx2_hash_refs(ctx, sc, vrspec, raw_prompt, anc_p, pass_num=pass_num, ch=ch)
+    if is_ref2va_spec(vrspec) or bool(vrspec.get("supports_image_refs")):
+        has_explicit, explicit_refs = resolve_explicit_image_refs(ctx.project_dir, sc=sc, ch=ch, vshared=getattr(ctx, "video_shared_cfg", None))
+        cand_refs = ctx.resolve_chunk_image_refs(sc, ch, raw_prompt) if (ch and hasattr(ctx, "resolve_chunk_image_refs")) else ctx.resolve_scene_image_refs(sc, raw_prompt)
+        exp_p = expand_variables(raw_prompt, getattr(ctx, "variables", None) or {})
+        _, resolved, _ = resolve_ref2va_task_inputs(
+            raw_prompt, exp_p,
+            tag_lookup=getattr(ctx, "tag_lookup", None),
+            supports_refs=True,
+            fallback_refs=cand_refs,
+            explicit_refs=explicit_refs,
+            has_explicit=has_explicit,
+            prompt_style=vrspec.get("prompt_style", "h3"),
+            variables=getattr(ctx, "variables", None),
+        )
         return resolved
     return []
+
+
+def describe_ref_path_origin(ctx, sc: dict, ref_path: Path, raw_prompt: str = "", ch: dict | None = None) -> str:
+    """Returns '@tag' if ref_path belongs to a matched character look in raw_prompt/scene, else ''."""
+    tag_lookup = getattr(ctx, "tag_lookup", None) or {}
+    if not tag_lookup:
+        return ""
+    from .characters import find_prompt_entities
+    from .prompts import compile_modular_scene_prompt, expand_variables
+
+    p_src = str(raw_prompt or (ch.get("prompt") if isinstance(ch, dict) else "") or compile_modular_scene_prompt(sc) or "")
+    exp_p = expand_variables(p_src, getattr(ctx, "variables", None) or {})
+    ents = find_prompt_entities(p_src, tag_lookup) or find_prompt_entities(exp_p, tag_lookup)
+    try:
+        target_key = str(Path(ref_path).resolve()).lower()
+    except OSError:
+        target_key = str(ref_path).lower()
+    tags: list[str] = []
+    for ent in ents:
+        for p in ent.get("image_refs") or ():
+            try:
+                pk = str(Path(p).resolve()).lower()
+            except OSError:
+                pk = str(p).lower()
+            if pk == target_key and ent.get("tag") and ent["tag"] not in tags:
+                tags.append(ent["tag"])
+    return ", ".join(tags)

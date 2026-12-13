@@ -177,6 +177,7 @@ def run_stage1_anchors(
     sync_only: bool = False,
     dummy_render: bool = False,
     emit_queue_tags: bool = True,
+    auto_activate: bool = True,
 ) -> set[str]:
     def_rid = str(ctx.default_anchor_renderer)
     def_model = (ctx.anchor_renderers.get(def_rid) or ctx.fal_anchor_renderers.get(def_rid) or {}).get("model_type", "qwen_image_21_turbo_7B")
@@ -279,19 +280,14 @@ def run_stage1_anchors(
             continue
 
         reason = "FORCED" if forced else ("CONFIG CHANGED" if file_exists else "MISSING FILE")
-        from .anchor_takes import (
-            archive_anchor_take_file,
-            clean_anchor_queue_stem,
-            load_anchor_takes_manifest,
-            parse_anchor_batch_count,
-            parse_anchor_explicit_seed,
-            select_unused_take_seeds,
-        )
+        from .anchor_takes import archive_anchor_take_file, clean_anchor_queue_stem, load_anchor_takes_manifest, parse_anchor_batch_count, parse_anchor_explicit_seed, select_unused_take_seeds
 
         if file_exists:
+            slot_pre = (load_anchor_takes_manifest(ctx.anchors_dir).get("anchors", {}).get(aid.upper()) or {})
             archive_anchor_take_file(
                 ctx.anchors_dir, ctx.project_dir, aid, target_file, sp,
-                seed=int(sp.get("seed", 42)), model_type=model_type, resolution=res_val, make_active=False,
+                seed=int(sp.get("seed", 42)), model_type=model_type, resolution=res_val,
+                make_active=(not bool(slot_pre.get("active_take_id"))),
             )
         explicit_seed = parse_anchor_explicit_seed(force_anchors, fn) if forced else None
         base_seed = int(sp.get("seed", 42))
@@ -317,39 +313,27 @@ def run_stage1_anchors(
                 flush=True,
             )
             if emit_queue_tags:
-                print(f"[QUEUE_ACTIVE] {json.dumps({'idx': idx, 'total': len(ctx.anchors), 'filename': q_fn, 'reason': reason, 'model': model_type, 'frames': 1, 'resolution': res_val, 'take': b_idx + 1, 'take_count': batch_count, 'started_at': round(time.time(), 3)})}", flush=True)
+                print(f"[QUEUE_ACTIVE] {json.dumps({'idx': idx, 'total': len(ctx.anchors), 'filename': q_fn, 'reason': reason, 'backend': anchor_backend, 'model': model_type, 'frames': 1, 'resolution': res_val, 'take': b_idx + 1, 'take_count': batch_count, 'started_at': round(time.time(), 3)})}", flush=True)
 
-            if target_file.exists():
+            if auto_activate and target_file.exists():
                 target_file.unlink()
+            ext = target_file.suffix or ".jpg"
+            render_dest = target_file if auto_activate else (ctx.anchors_dir / "takes" / aid.upper() / f"_staging_{q_stem}{ext}")
+            out_stem_arg = target_file.stem if auto_activate else q_stem
 
             if dummy_render:
                 t0 = time.time()
-                target_file.parent.mkdir(parents=True, exist_ok=True)
+                render_dest.parent.mkdir(parents=True, exist_ok=True)
                 write_engine_status(
                     ctx,
                     {
-                        "state": "rendering",
-                        "backend": anchor_backend,
-                        "stage": "anchor",
-                        "idx": idx,
-                        "total": len(ctx.anchors),
-                        "filename": q_fn,
-                        "output_filename": q_stem,
-                        "reason": reason,
-                        "model": model_type,
-                        "frames": 1,
-                        "resolution": res_val,
-                        "phase": "loading_model",
-                        "raw_phase": "Loading anchor model...",
-                        "status_text": "Loading anchor model...",
-                        "step": None,
-                        "total_steps": None,
-                        "pct": 10.0,
-                        "started_at": round(t0, 3),
+                        "state": "rendering", "backend": anchor_backend, "stage": "anchor",
+                        "idx": idx, "total": len(ctx.anchors), "filename": q_fn, "output_filename": q_stem,
+                        "reason": reason, "model": model_type, "frames": 1, "resolution": res_val,
+                        "phase": "loading_model", "raw_phase": "Loading anchor model...", "status_text": "Loading anchor model...",
+                        "step": None, "total_steps": None, "pct": 10.0, "started_at": round(t0, 3),
                     },
-                    merge=False,
-                    backend=anchor_backend,
-                    task_stem=q_stem,
+                    merge=False, backend=anchor_backend, task_stem=q_stem,
                 )
                 for step in range(1, 3):
                     if check_cancel_requested(ctx, backend=anchor_backend, task_stem=q_stem):
@@ -358,16 +342,9 @@ def run_stage1_anchors(
                         raise RuntimeError(f"Cancelled generating {fn}")
                     pct = round((step / 2) * 100, 1)
                     prog = {
-                        "idx": idx,
-                        "filename": q_fn,
-                        "phase": "Sampling",
-                        "raw_phase": "Sampling",
-                        "status_text": f"Sampling {step}/2{batch_lbl}",
-                        "step": step,
-                        "total_steps": 2,
-                        "pct": pct,
-                        "window_index": None,
-                        "window_count": None,
+                        "idx": idx, "filename": q_fn, "backend": anchor_backend,
+                        "phase": "Sampling", "raw_phase": "Sampling", "status_text": f"Sampling {step}/2{batch_lbl}",
+                        "step": step, "total_steps": 2, "pct": pct, "window_index": None, "window_count": None,
                     }
                     print(f"\n[QUEUE_PROGRESS] {json.dumps(prog)}", flush=True)
                     write_engine_status(ctx, prog, backend=anchor_backend, task_stem=q_stem)
@@ -376,19 +353,19 @@ def run_stage1_anchors(
                         str(ctx.ffmpeg), "-y", "-f", "lavfi",
                         "-i", "color=c=0x1e293b:s=960x544:d=1",
                         "-vf", f"drawtext=text='[DUMMY ANCHOR {aid} s{seed_val}]':fontcolor=white:fontsize=32:x=(w-text_w)/2:y=(h-text_h)/2",
-                        "-frames:v", "1", "-q:v", "2", str(target_file),
+                        "-frames:v", "1", "-q:v", "2", str(render_dest),
                     ],
                     check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
                 elapsed = round(time.time() - t0, 2)
                 done_ts = round(time.time(), 3)
-                print(f"      -> [DUMMY] Generated mock anchor {target_file.name}{batch_lbl} in {elapsed:.2f}s", flush=True)
+                print(f"      -> [DUMMY] Generated mock anchor {render_dest.name}{batch_lbl} in {elapsed:.2f}s", flush=True)
             else:
                 session = resolve_session_for_backend(lazy_session, anchor_backend)
                 cfg = ctx.make_anchor_task(
                     session=session,
                     rspec=rspec,
-                    output_filename=target_file.stem,
+                    output_filename=out_stem_arg,
                     prompt=adapted_prompt,
                     seed=seed_val,
                     resolution=res_val,
@@ -424,39 +401,38 @@ def run_stage1_anchors(
                     raise RuntimeError(f"Failed generating {fn}: {err_list}")
 
                 gen_path = Path(res.generated_files[0])
-                if gen_path.resolve() != target_file.resolve():
-                    shutil.move(str(gen_path), str(target_file))
+                render_dest.parent.mkdir(parents=True, exist_ok=True)
+                if gen_path.resolve() != render_dest.resolve():
+                    shutil.move(str(gen_path), str(render_dest))
                 elapsed = round(time.time() - t0, 1)
                 done_ts = round(time.time(), 3)
-                print(f"      -> Saved {target_file.name}{batch_lbl} in {elapsed:.1f}s", flush=True)
+                lbl_dest = target_file.name if auto_activate else f"vault/{aid} (review pending)"
+                print(f"      -> Saved {lbl_dest}{batch_lbl} in {elapsed:.1f}s", flush=True)
 
             tk_anc = archive_anchor_take_file(
-                ctx.anchors_dir, ctx.project_dir, aid, target_file, sp,
-                seed=seed_val, model_type=model_type, resolution=res_val, make_active=True,
+                ctx.anchors_dir, ctx.project_dir, aid, render_dest, sp,
+                seed=seed_val, model_type=model_type, resolution=res_val, make_active=auto_activate,
                 image_refs=to_proj_rel_paths(ctx.project_dir, resolved_refs),
             )
-            anchor_hashes[fn] = cur_hash
-            anchor_file_hashes[aid] = _file_sha256(target_file)
-            anc_meta = {"completed_at": done_ts, "elapsed": elapsed, **({"take_id": tk_anc["take_id"]} if isinstance(tk_anc, dict) and tk_anc.get("take_id") else {})}
-            ar = state.setdefault("anchor_renders", {}); ar[fn] = ar[q_fn] = ar[q_stem] = anc_meta
-            ctx.save_state_hashes(state, updated_sections={"anchors", "anchor_file_hashes", "anchor_renders"})
+            if not auto_activate and render_dest.exists():
+                render_dest.unlink(missing_ok=True)
+            anc_meta = {"completed_at": done_ts, "elapsed": elapsed, "active": bool(auto_activate), **({"take_id": tk_anc["take_id"]} if isinstance(tk_anc, dict) and tk_anc.get("take_id") else {})}
+            ar = state.setdefault("anchor_renders", {}); ar[q_fn] = ar[q_stem] = anc_meta
+            if auto_activate:
+                anchor_hashes[fn] = cur_hash
+                anchor_file_hashes[aid] = _file_sha256(target_file)
+                ar[fn] = anc_meta
+                ctx.save_state_hashes(state, updated_sections={"anchors", "anchor_file_hashes", "anchor_renders"})
+                regenerated_anchors.add(aid)
+                regenerated_anchors.add(fn)
+            else:
+                ctx.save_state_hashes(state, updated_sections={"anchor_renders"})
             if emit_queue_tags:
-                print(f"[QUEUE_DONE] {json.dumps({'idx': idx, 'filename': q_fn, 'elapsed': elapsed, 'completed_at': done_ts, 'take': b_idx + 1, 'take_count': batch_count, **({'take_id': tk_anc['take_id']} if isinstance(tk_anc, dict) and tk_anc.get('take_id') else {})})}", flush=True)
+                print(f"[QUEUE_DONE] {json.dumps({'idx': idx, 'filename': q_fn, 'elapsed': elapsed, 'completed_at': done_ts, 'activated': bool(auto_activate), 'take': b_idx + 1, 'take_count': batch_count, **({'take_id': tk_anc['take_id']} if isinstance(tk_anc, dict) and tk_anc.get('take_id') else {})})}", flush=True)
             write_engine_status(
-                ctx,
-                {
-                    "state": "completed",
-                    "phase": "completed",
-                    "raw_phase": "Completed",
-                    "pct": 100.0,
-                    "elapsed": elapsed,
-                    "completed_at": done_ts,
-                },
-                backend=anchor_backend,
-                task_stem=q_stem,
+                ctx, {"state": "completed", "phase": "completed", "raw_phase": "Completed", "pct": 100.0, "elapsed": elapsed, "completed_at": done_ts},
+                backend=anchor_backend, task_stem=q_stem,
             )
-            regenerated_anchors.add(aid)
-            regenerated_anchors.add(fn)
 
     return regenerated_anchors
 

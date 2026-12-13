@@ -18,25 +18,15 @@ from .media_utils import (
 )
 from .prompts import resolve_master_resolution
 from .project_paths import resolve_manifest_active_take_clip
-
-
-def _emit_stitch_progress(pct: int, phase: str, detail: str = "", current: int = 0, total: int = 0) -> None:
-    payload = {"pct": max(0, min(100, int(pct))), "phase": phase, "detail": detail, "current": current, "total": total}
-    print(f"[MASTER_STITCH_PROGRESS] {json.dumps(payload)}", flush=True)
+from .stage3_mux import (
+    emit_stitch_progress as _emit_stitch_progress,
+    mux_concat_master_with_progress,
+    run_ffmpeg_checked as _stage3_run_ffmpeg_checked,
+)
 
 
 def _run_ffmpeg_checked(cmd: list[str], step_desc: str, log_prefix: str = "") -> bool:
-    proc = subprocess.run(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace"
-    )
-    rc = 0 if proc is None else getattr(proc, "returncode", 0)
-    if rc == 0:
-        return True
-    out_txt = getattr(proc, "stdout", "") or ""
-    lines = [ln.strip() for ln in out_txt.splitlines() if ln.strip()]
-    tail = " | ".join(lines[-8:])[:500] if lines else f"exit code {rc}"
-    print(f"{log_prefix}[Error] [MASTER_STITCH_FAILED] FFmpeg {step_desc} failed (exit {rc}): {tail}", flush=True)
-    return False
+    return _stage3_run_ffmpeg_checked(cmd, step_desc, log_prefix=log_prefix, run_fn=subprocess.run)
 
 
 def build_stage3_ffmpeg_extra_filters(ffmpeg_filters: dict | None) -> tuple[list[str], list[str]]:
@@ -166,7 +156,7 @@ def _ensure_master_gap_clip(
             "-i", f"color=c=black:s={res_tag}:r={ctx.fps}",
             "-vf", "scale=out_range=tv,format=yuv420p,setsar=1:1",
             "-frames:v", str(gap_frames),
-            "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-color_range", "tv", "-pix_fmt", "yuv420p",
+            "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-color_range", "tv", "-pix_fmt", "yuv420p",
             str(gap_clip),
         ],
         f"gap filler {gap_clip.name}",
@@ -281,7 +271,7 @@ def _build_placeholder_ffmpeg_cmd(
     fps = float(ctx.fps)
     out_args = [
         "-frames:v", str(target_frames),
-        "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+        "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "18",
         "-color_range", "tv", "-pix_fmt", "yuv420p",
         str(dst_placeholder),
     ]
@@ -293,6 +283,7 @@ def _build_placeholder_ffmpeg_cmd(
                 *ph_scale_filters,
                 "scale=out_range=tv",
                 "format=yuv420p",
+                "setparams=range=tv",
                 f"fps={ctx.fps}",
                 f"tpad=stop_mode=clone:stop={max(0, target_frames - 1)}",
                 f"trim=end_frame={target_frames}",
@@ -319,6 +310,7 @@ def _build_placeholder_ffmpeg_cmd(
                 *ph_scale_filters,
                 "scale=out_range=tv",
                 "format=yuv420p",
+                "setparams=range=tv",
                 f"fps={ctx.fps}",
                 f"tpad=stop_mode=clone:stop={max(0, seg_frames - 1)}",
                 f"trim=end_frame={seg_frames}",
@@ -371,6 +363,7 @@ def assemble_progressive_master(
     target_tw, target_th = [int(v) for v in res_str.split(":")]
     scale_filters = build_stage3_scale_filters(res_str, scale_algo=scale_algo, sharpen=sharpen, preserve_aspect=True)
     concat_lines = []
+    concat_paths: list[Path] = []
     last_idx = len(scene_meta) - 1
     rendered_count = 0
     placeholder_count = 0
@@ -442,10 +435,11 @@ def assemble_progressive_master(
                 flush=True,
             )
             gap_clip = ctx.trimmed_dir / f"{i:02d}_{sid}_gap_{res_tag}.mp4"
-            gap_sig = f"gap_{prev_end_frame}_{raw_start_frame}_{res_str}_{ctx.fps}"
+            gap_sig = f"gap_h1_{prev_end_frame}_{raw_start_frame}_{res_str}_{ctx.fps}"
             if not _ensure_master_gap_clip(ctx, gap_clip, trim_cache, gap_frames, gap_sig, res_str, log_prefix=log_prefix):
                 return False
             concat_lines.append(f"file '{_concat_entry_path(gap_clip, ctx.trimmed_dir)}'")
+            concat_paths.append(gap_clip)
             start_frame = raw_start_frame
         else:
             start_frame = raw_start_frame
@@ -537,6 +531,7 @@ def assemble_progressive_master(
                     f"fps={ctx.fps}",
                     "scale=out_range=tv",
                     "format=yuv420p",
+                    "setparams=range=tv",
                     *fade_filters,
                 ])
                 if not _run_ffmpeg_checked(
@@ -568,7 +563,7 @@ def assemble_progressive_master(
             active_clip = dst_placeholder
             segs = resolve_placeholder_segments(ctx, sc, curr_sc, start_frame, end_frame, sc_start)
             seg_sig = "|".join(f"{e_f - s_f}:{(p.name if p else '0')}" for s_f, e_f, p in segs)
-            ph_sig = f"{trim_sig}_{seg_sig}"
+            ph_sig = f"{trim_sig}_{seg_sig}_h1"
             max_anchor_mtime = max((p.stat().st_mtime for _, _, p in segs if p is not None and p.is_file()), default=0.0)
             needs_encode = (
                 (not dst_placeholder.exists())
@@ -600,6 +595,7 @@ def assemble_progressive_master(
                 trim_cache[dst_placeholder.name] = ph_sig
 
         concat_lines.append(f"file '{_concat_entry_path(active_clip, ctx.trimmed_dir)}'")
+        concat_paths.append(active_clip)
 
         if ctx.generate_review_strips:
             strip_jpg = ctx.strips_dir / f"review_{sid}.jpg"
@@ -633,8 +629,6 @@ def assemble_progressive_master(
     total_dur = scene_span if scene_span > 0 else float(ctx.total_duration or 0.0)
     tmp_output = ctx.master_output.with_suffix(".tmp.mp4")
 
-    _emit_stitch_progress(82, "Muxing master video & audio", f"Concatenating {len(scene_meta)} scenes ({rendered_count} clips, {placeholder_count} placeholders) at {res_tag}...", total_scenes, total_scenes)
-
     has_master_audio = (
         bool(ctx.master_audio)
         and ctx.master_audio.is_file()
@@ -647,22 +641,12 @@ def assemble_progressive_master(
         print(f"{log_prefix}[Warning] Master audio '{ctx.master_audio.name if ctx.master_audio else 'missing'}' not found or has no audio stream; muxing silent stereo audio track.", flush=True)
         audio_inputs = ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
 
-    if not _run_ffmpeg_checked(
-        [
-            str(ctx.ffmpeg), "-y",
-            "-f", "concat", "-safe", "0", "-i", str(concat_txt),
-            *audio_inputs,
-            "-map", "0:v:0", "-map", "1:a:0",
-            "-r", str(ctx.fps),
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-color_range", "tv", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "320k",
-            "-t", f"{total_dur:.3f}",
-            str(tmp_output),
-        ],
-        "master concat/mux",
-        log_prefix=log_prefix,
+    mux_detail = f"Concatenating {len(scene_meta)} scenes ({rendered_count} clips, {placeholder_count} placeholders) at {res_tag}..."
+    if not mux_concat_master_with_progress(
+        ctx.ffmpeg, ctx.trimmed_dir, concat_txt, concat_paths, audio_inputs, tmp_output,
+        (target_tw, target_th), float(ctx.fps), total_dur, mux_detail, total_scenes,
+        log_prefix=log_prefix, run_fn=subprocess.run,
     ):
-        tmp_output.unlink(missing_ok=True)
         return False
 
     _emit_stitch_progress(96, "Finalizing master MP4", f"Writing {ctx.master_output.name}...", total_scenes, total_scenes)

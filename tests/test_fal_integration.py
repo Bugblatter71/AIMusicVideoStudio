@@ -1572,15 +1572,15 @@ console.log("NODE_MULTI_ENGINE_OK");
         server.PROJECTS_DIR = cfg_p.parent.parent
         try:
             # 2. Defaults = 1 & bounds clamping via POST /api/render/engines
-            server.max_parallel.update({"local": 1, "fal": 1, "minimax": 1})
+            server.max_parallel.update({"local": 1, "remote_wgp": 1, "fal": 1, "minimax": 1})
             st0 = server.get_multi_engine_render_status()
-            self.assertEqual(st0["max_parallel"], {"local": 1, "fal": 1, "minimax": 1})
+            self.assertEqual(st0["max_parallel"], {"local": 1, "remote_wgp": 1, "fal": 1, "minimax": 1})
 
             h_mp = _DummyHandler("/api/render/engines")
             self.assertTrue(server_fal.handle_fal_post(h_mp, "/api/render/engines", {
                 "slug": slug, "max_parallel": {"local": 8, "fal": 2, "minimax": 99},
             }))
-            self.assertEqual(h_mp.payload["max_parallel"], {"local": 1, "fal": 2, "minimax": 30})
+            self.assertEqual(h_mp.payload["max_parallel"], {"local": 1, "remote_wgp": 1, "fal": 2, "minimax": 30})
             self.assertTrue(server.compute_fast_project_queue(slug, force_recheck=True))
 
             # 3. Run 2 concurrent fal tasks while minimax starts at 1, then scale minimax 1 -> 2 mid-run
@@ -1739,12 +1739,13 @@ vm.createContext(ctx);
 vm.runInContext(fs.readFileSync("work/ui/static/js/queue_engines.js", "utf8"), ctx);
 vm.runInContext(fs.readFileSync("work/ui/static/js/queue_and_console.js", "utf8"), ctx);
 
-assert.deepStrictEqual(JSON.parse(JSON.stringify(ctx.getMaxParallelMap())), { local: 1, fal: 1, minimax: 1 });
+assert.deepStrictEqual(JSON.parse(JSON.stringify(ctx.getMaxParallelMap())), { local: 1, remote_wgp: 1, fal: 1, minimax: 1 });
 ctx.syncMultiEngineStatusUI({
-  enabled_engines: { local: true, fal: true, minimax: true },
-  max_parallel: { local: 1, fal: 3, minimax: 2 },
+  enabled_engines: { local: true, remote_wgp: false, fal: true, minimax: true },
+  max_parallel: { local: 1, remote_wgp: 1, fal: 3, minimax: 2 },
   engines: {
     local: { running: false, active_tasks: [] },
+    remote_wgp: { running: false, active_tasks: [] },
     fal: { running: true, active_tasks: [
       { filename: "S01_solo_832x480.mp4", started_at: 100, draining: false, engine_status: { phase: "queued", raw_phase: "IN_QUEUE", pct: null } },
       { filename: "S02_solo_832x480.mp4", started_at: 101, draining: false, engine_status: { phase: "uploading", raw_phase: "Submitting", pct: null } },

@@ -106,15 +106,25 @@ echo   Root Dir   : %PIPELINE_ROOT%
 echo   Python Env : %PINOKIO_PY%
 echo ============================================================================
 echo.
+set "MVG_UI_WRAPPER=1"
 set "_UI_ARGS=--port 7860"
 if not "%MVG_NO_BROWSER%"=="1" (
     echo Launching your browser at http://127.0.0.1:7860 ...
     set "_UI_ARGS=--port 7860 --open-browser"
 )
 
+:ui_loop
 "%PINOKIO_PY%" -u "%PIPELINE_ROOT%\work\ui\server.py" %_UI_ARGS%
-if not "%ERRORLEVEL%"=="0" (
+set "_UI_EXIT=%ERRORLEVEL%"
+if "%_UI_EXIT%"=="42" (
     echo.
-    echo [ERROR] UI Server exited with code %ERRORLEVEL%.
+    echo [Studio UI] Restarting UI Server ^(:7860^) - Render Daemon ^& active renders continue uninterrupted...
+    set "_UI_ARGS=--port 7860"
+    timeout /t 1 /nobreak >nul
+    goto :ui_loop
+)
+if not "%_UI_EXIT%"=="0" (
+    echo.
+    echo [ERROR] UI Server exited with code %_UI_EXIT%.
     pause
 )

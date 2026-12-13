@@ -11,6 +11,7 @@ from pathlib import Path
 from .perf_cache import baseline_seed_get, baseline_seed_set, baseline_seed_sig
 from .prompts import extract_anchor_id
 from .project_paths import _BUILTIN_RES_MAP, _P1_SYNC_KEYS, _P2_SYNC_KEYS, _resolve_take_target_resolution, find_companion_pass1_take, path_rel_str, resolve_project_dirs, resolve_state_hashes_paths, resolve_take_target_renderer, resolve_vault_media_path, restore_active_files_after_vault, relativize_task_paths, sync_restored_scene_fields
+from .take_pins import _dedup_scene_takes, clear_scene_queue_curation_safe, clear_take_pin, compute_scene_pin_context, copy_strip_isolated, find_active_render_conflict, is_pinned_take_current, record_take_pin, sid_fallback
 
 
 def safe_link_or_copy(src: Path, dst: Path) -> bool:
@@ -123,40 +124,6 @@ def _build_seeded_take_entry(
     }
 
 
-def _dedup_scene_takes(sc_entry: dict) -> bool:
-    takes = sc_entry.get("takes")
-    if not isinstance(takes, list) or not takes:
-        return False
-    changed = False
-    seen: set[str] = set()
-    active_id = sc_entry.get("active_take_id")
-    active_map = sc_entry.setdefault("active_takes", {})
-    for idx, t in enumerate(takes):
-        tid = str(t.get("take_id") or "")
-        if not tid or tid in seen or tid in ("take_baseline", "take_baseline_default"):
-            raw = f"{t.get('vault_rel_mp4') or t.get('out_name') or sid_fallback(t)}:{idx}"
-            new_tid = f"take_{hashlib.sha1(raw.encode()).hexdigest()[:12]}"
-            while new_tid in seen:
-                new_tid = f"{new_tid}_{idx}"
-            if tid and tid not in seen:
-                if active_id == tid:
-                    sc_entry["active_take_id"] = new_tid
-                for pk, av in list(active_map.items()):
-                    if av == tid:
-                        active_map[pk] = new_tid
-            t["take_id"] = new_tid
-            changed = True
-        seen.add(t["take_id"])
-        if t.get("take_number") != idx + 1:
-            t["take_number"] = idx + 1
-            changed = True
-    return changed
-
-
-def sid_fallback(t: dict) -> str:
-    return str(t.get("scene_id") or "scene")
-
-
 def ensure_baseline_takes_seeded(proj_dir: Path, config_file: Path | None = None) -> dict:
     """Ensures existing renders and takes vault are registered in takes_manifest.json."""
     from .media_utils import locked_file_op
@@ -233,7 +200,7 @@ def _ensure_baseline_takes_seeded_locked(proj_dir: Path, renders_dir: Path, conf
         vault_rel_strip = None
         if strip_path and strip_path.is_file() and strip_path.stat().st_size > 0:
             vault_rel_strip = f"takes/{sid}/{out_name}__{t_hash_prefix}_strip.jpg"
-            safe_link_or_copy(strip_path, renders_dir / vault_rel_strip)
+            copy_strip_isolated(strip_path, renders_dir / vault_rel_strip)
 
         entry = _build_seeded_take_entry(
             proj_dir, sid, out_name, pass_num, mp4_path, vault_rel_mp4, vault_rel_strip,
@@ -343,7 +310,7 @@ def after_scene_render(
     strip_src, vault_rel_strip = _find_strip(ctx.project_dir, sid, out_name), None
     if strip_src and strip_src.is_file():
         vault_rel_strip = f"takes/{sid}/{out_name}__{t_hash_prefix}_strip.jpg"
-        safe_link_or_copy(strip_src, renders_dir / vault_rel_strip)
+        copy_strip_isolated(strip_src, renders_dir / vault_rel_strip)
     from .media_utils import locked_file_op
     with locked_file_op(get_takes_manifest_path(ctx.project_dir).with_suffix(".lock")):
         manifest = load_takes_manifest(ctx.project_dir)
@@ -384,6 +351,7 @@ def after_scene_render(
             if out_mp4.resolve() != vault_mp4.resolve(): safe_link_or_copy(vault_mp4, out_mp4)
             active_map[pkey] = take_id
             if pass_num != 1 or not active_map.get("p2"): sc_entry["active_take_id"] = take_id
+            clear_take_pin(sc_entry, pkey)
         save_takes_manifest(ctx.project_dir, manifest)
         return {**take_entry, "_activated": not keep_prev}
 
@@ -433,6 +401,9 @@ def try_auto_promote_vault_hit(proj_dir: Path, *args, **kwargs) -> bool:
     sc_entry = manifest.get("scenes", {}).get(sid, {})
     takes = sc_entry.get("takes", [])
     if not takes:
+        return False
+    cfg_sc = next((s for s in json.loads(Path(config_file).read_text(encoding="utf-8")).get("scenes", []) if s.get("id") == sid), None) if (config_file and Path(config_file).is_file()) else None
+    if is_pinned_take_current(sc_entry, pass_num, valid_hashes, cur_sc=cfg_sc):
         return False
 
     pdirs = resolve_project_dirs(proj_dir, config_file=config_file)
@@ -543,7 +514,7 @@ def promote_take_to_active(
 
     active_strip = _active_strip_path(proj_dir, sid)
     vault_strip = resolve_vault_media_path(proj_dir, renders_dir, target_take, path_key="strip_path", rel_key="vault_rel_strip") or (renders_dir / (target_take.get("vault_rel_strip") or ""))
-    if vault_strip.is_file(): safe_link_or_copy(vault_strip, active_strip)
+    if vault_strip.is_file(): copy_strip_isolated(vault_strip, active_strip)
     for stale in active_strip.parent.glob(f"{sid}_strip_*f.jpg"): stale.unlink(missing_ok=True)
 
     anchor_floor = 0.0
@@ -565,8 +536,11 @@ def promote_take_to_active(
     for v_mp4, a_mp4, tk, tk_pass in sync_pairs:
         tk_out = tk["out_name"]
         promoted_passes.append(tk_pass)
-        safe_mtime = max(time.time(), v_mp4.stat().st_mtime + 2.0, anchor_floor)
-        _adjust_promote_mtime(renders_dir, a_mp4, tk_out, tk_pass, tk, sc_entry, takes, safe_mtime, min_mtime=anchor_floor)
+        pin_ctx = compute_scene_pin_context(proj_dir, config_file, sid, tk_pass, tk_out, target_sc)
+        a_floor = max(anchor_floor, float(pin_ctx.get("floor_mtime") or 0.0))
+        safe_mtime = max(time.time(), v_mp4.stat().st_mtime + 2.0, a_floor)
+        _adjust_promote_mtime(renders_dir, a_mp4, tk_out, tk_pass, tk, sc_entry, takes, safe_mtime, min_mtime=a_floor)
+        record_take_pin(sc_entry, _pass_key(tk_pass), tk, pin_ctx)
         t_hash = tk.get("task_hash") or ""
         for hk in ("task_hashes", "tasks"):
             if t_hash: state_data.setdefault(hk, {})[tk_out] = t_hash
@@ -619,6 +593,7 @@ def delete_scene_take(proj_dir: Path, config_file: Path | None, sid: str, take_i
         else: sc_entry["active_takes"].pop(pkey, None)
     if sc_entry.get("active_take_id") == take_id:
         sc_entry["active_take_id"] = same_pass[-1]["take_id"] if same_pass else (takes[-1]["take_id"] if takes else None)
+    clear_take_pin(sc_entry, pkey, take_id=take_id)
 
     state_file, state_data = get_state_hashes_file(proj_dir), {}
     if state_file.is_file():
@@ -758,7 +733,8 @@ def rollback_project_checkpoint(proj_dir: Path, config_file: Path | str | None =
                     a_mp4 = renders_dir / f"{t_obj['out_name']}.mp4"
                     if v_mp4 and v_mp4.is_file(): safe_link_or_copy(v_mp4, a_mp4); restored_count += 1
                     v_strip = resolve_vault_media_path(proj_dir, renders_dir, t_obj, path_key="strip_path", rel_key="vault_rel_strip")
-                    if v_strip and v_strip.is_file(): safe_link_or_copy(v_strip, _active_strip_path(proj_dir, t_obj.get("scene_id", "")))
+                    if v_strip and v_strip.is_file(): copy_strip_isolated(v_strip, _active_strip_path(proj_dir, t_obj.get("scene_id", "")))
+                    clear_take_pin(sc_entry, pkey)
                     sc_entry.setdefault("active_takes", {})[pkey] = tid
                     sc_entry["active_take_id"] = tid
             save_takes_manifest(proj_dir, manifest)
@@ -797,29 +773,23 @@ def handle_takes_api(handler, action: str, path: str = "", body: dict | None = N
         cfg_sids = {str(s.get("id") or "").strip().upper() for s in json.loads(cfile.read_text(encoding="utf-8")).get("scenes", []) if isinstance(s, dict)} if (cfile and cfile.is_file()) else None
         sc_data = {} if (cfg_sids is not None and parts[1].strip().upper() not in cfg_sids) else manifest.get("scenes", {}).get(parts[1], {})
         handler.send_json({"success": True, "scene_id": parts[1], "active_take_id": sc_data.get("active_take_id"), "active_takes": sc_data.get("active_takes", {}), "takes": sc_data.get("takes", [])}); return
-    if action == "get_checkpoints":
-        pdir, _ = _resolve_proj(path[len("/api/checkpoints/"):].strip("/"))
+    if action in ("get_checkpoints", "get_vault_stats"):
+        pfx = "/api/checkpoints/" if action == "get_checkpoints" else "/api/vault/stats/"
+        pdir, _ = _resolve_proj(path[len(pfx):].strip("/"))
         if not pdir: handler.send_error_json("Project not found", status=HTTPStatus.NOT_FOUND); return
-        handler.send_json({"success": True, "checkpoints": list_project_checkpoints(pdir), "vault_stats": get_vault_stats(pdir)}); return
-    if action == "get_vault_stats":
-        pdir, _ = _resolve_proj(path[len("/api/vault/stats/"):].strip("/"))
-        if not pdir: handler.send_error_json("Project not found", status=HTTPStatus.NOT_FOUND); return
-        handler.send_json({"success": True, **get_vault_stats(pdir)}); return
+        handler.send_json({"success": True, **({"checkpoints": list_project_checkpoints(pdir), "vault_stats": get_vault_stats(pdir)} if action == "get_checkpoints" else get_vault_stats(pdir))}); return
     body = body or {}
     if action in ("activate", "delete_take"):
         p_slug, sid, tid = body.get("project") or body.get("slug"), body.get("scene_id"), body.get("take_id")
         if not p_slug or not sid or not tid: handler.send_error_json("project, scene_id, and take_id are required"); return
         pdir, cfile = _resolve_proj(p_slug)
         if not pdir or (action == "activate" and not cfile): handler.send_error_json("Project or config not found", status=HTTPStatus.NOT_FOUND); return
+        if action == "activate" and (ren_st := find_active_render_conflict(srv, p_slug, sid, pass_num=body.get("pass_num"))):
+            handler.send_error_json(f"Scene {sid} is currently rendering on {ren_st.get('backend') or 'engine'} — stop the active render first before restoring a take.", status=HTTPStatus.CONFLICT); return
         try:
             res = promote_take_to_active(pdir, cfile, sid, tid, restore_timing=bool(body.get("restore_timing"))) if action == "activate" else delete_scene_take(pdir, cfile, sid, tid)
             if not res.get("success", True): handler.send_error_json(res.get("error", "Failed"), status=HTTPStatus.NOT_FOUND); return
-            if action == "activate":
-                try: from ui.server_queue_history import clear_scene_queue_curation
-                except ImportError:
-                    try: from work.ui.server_queue_history import clear_scene_queue_curation
-                    except ImportError: clear_scene_queue_curation = None
-                if clear_scene_queue_curation: clear_scene_queue_curation(srv, pdir, sid, passes=tuple(res.get("promoted_passes") or (1, 2, None)))
+            if action == "activate": clear_scene_queue_curation_safe(srv, pdir, sid, tuple(res.get("promoted_passes") or (1, 2, None)))
             if srv and hasattr(srv, "compute_fast_project_queue"): srv.compute_fast_project_queue(p_slug, force_recheck=True)
             handler.send_json({"success": True, **res})
         except Exception as e: handler.send_error_json(str(e))

@@ -37,15 +37,11 @@ except ImportError:
 
 
 try:
+    from .server_security import resolve_project_dir_safe
+    from .server_engine_io import parse_valid_engine
+except ImportError:
     from server_security import resolve_project_dir_safe
     from server_engine_io import parse_valid_engine
-except ImportError:
-    try:
-        from work.ui.server_security import resolve_project_dir_safe
-        from work.ui.server_engine_io import parse_valid_engine
-    except ImportError:
-        from ui.server_security import resolve_project_dir_safe
-        from ui.server_engine_io import parse_valid_engine
 
 
 def _srv():
@@ -349,7 +345,7 @@ def enrich_queue_with_fal_metadata(
                     arspec = {}
             def_b = resolve_task_backend(ctx, sc=sp, rspec=arspec, stage="anchor") if (ctx is not None and sp is not None) else str(itm.get("backend") or "local")
             ovr_raw = str(itm.get("backend_override") or "").strip().lower()
-            backend = ovr_raw if ovr_raw in ("local", "fal") else def_b
+            backend = ovr_raw if ovr_raw in ("local", "remote_wgp", "fal") else def_b
             itm["resolved_default_backend"] = def_b
             itm["backend"] = backend
             if arspec.get("model_type"):
@@ -378,7 +374,7 @@ def enrich_queue_with_fal_metadata(
                 vrspec = {}
         default_backend = resolve_task_backend(ctx, sc=sc, rspec=vrspec, pass_num=pass_num, stage="video") if (ctx is not None and sc is not None) else "local"
         ovr_raw = str(itm.get("backend_override") or "").strip().lower()
-        backend = ovr_raw if ovr_raw in ("local", "fal", "minimax") else default_backend
+        backend = ovr_raw if ovr_raw in ("local", "remote_wgp", "fal", "minimax") else default_backend
         itm["resolved_default_backend"] = default_backend
         itm["backend"] = backend
         if vrspec.get("model_type"):
@@ -386,7 +382,26 @@ def enrich_queue_with_fal_metadata(
         if ctx is not None and sc is not None:
             try:
                 res_q = str(itm.get("resolution") or default_res)
-                itm["spatial_upsampling"] = str(ctx.resolve_scene_spatial_upsampling(sc, vrspec, res_str=res_q, pass_num=pass_num) or "")
+                up_val = str(ctx.resolve_scene_spatial_upsampling(sc, vrspec, res_str=res_q, pass_num=pass_num) or "")
+                itm["spatial_upsampling"] = up_val
+            except Exception:
+                up_val = ""
+            try:
+                head_p, tail_p = ctx.get_scene_render_padding(sc)
+                req_dur = (float(sc.get("end", 0)) + float(tail_p or 0)) - max(0.0, float(sc.get("start", 0)) - float(head_p or 0))
+                itm["video_length"] = int(ctx.valid_video_frames(req_dur, vrspec))
+            except Exception:
+                pass
+            try:
+                from pipeline.upscale import resolve_inline_and_chained_refiners
+            except ImportError:
+                from work.pipeline.upscale import resolve_inline_and_chained_refiners
+            try:
+                _, chained_refs = resolve_inline_and_chained_refiners(ctx.resolve_scene_filters(sc, vrspec, pass_num=pass_num), initial_upscale=up_val)
+                if chained_refs:
+                    itm["chained_ai_refiners"] = chained_refs
+                else:
+                    itm.pop("chained_ai_refiners", None)
             except Exception:
                 pass
         if backend in ("fal", "minimax"):

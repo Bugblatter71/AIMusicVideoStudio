@@ -246,6 +246,30 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
         backup_dir.mkdir(parents=True, exist_ok=True)
         proj_dir, cfg_path = _create_e2e_project(projects_dir, slug=slug)
 
+        from contextlib import ExitStack
+        from pipeline import fal_catalog
+        from ui import server_local_daemon, server_remote_wgp
+
+        iso_cfg_path = tmp_root / "local_config.json"
+        iso_health = {
+            "online": False, "checked_at": 0.0, "hostname": "", "gpu_name": "", "vram_gb": 0.0,
+            "busy": False, "active_job_id": "", "active_job": None, "loaded_model": "",
+            "available_models": [], "remote_daemon_sha256": "", "local_daemon_sha256": "",
+            "supports_self_update": False, "update_available": False, "error": "Remote GPU URL not configured",
+        }
+        orig_health_cache = dict(server_remote_wgp._health_cache)
+        server_remote_wgp._health_cache.update(iso_health)
+        iso_stack = ExitStack()
+        iso_stack.enter_context(mock.patch.object(fal_catalog, "_find_local_config_path", return_value=iso_cfg_path))
+        iso_stack.enter_context(mock.patch.object(fal_catalog, "_candidate_secret_config_paths", return_value=[]))
+        iso_stack.enter_context(mock.patch.object(
+            fal_catalog, "find_local_config",
+            side_effect=lambda *_: json.loads(iso_cfg_path.read_text(encoding="utf-8")) if iso_cfg_path.is_file() else {},
+        ))
+        iso_stack.enter_context(mock.patch.object(server_remote_wgp, "probe_remote_wgp_health", return_value=dict(iso_health)))
+        iso_stack.enter_context(mock.patch.object(server_remote_wgp, "cancel_remote_active_job", return_value={"ok": False, "cancelled_job_id": None}))
+        iso_stack.enter_context(mock.patch.object(server_local_daemon, "cancel_active_local_daemon_job", return_value=None))
+
         orig_projects = server.PROJECTS_DIR
         orig_backup = server.BACKUP_DIR
         orig_dummy = server.dummy_render_mode
@@ -315,6 +339,12 @@ class TestStudioUiPlaywrightE2E(unittest.TestCase):
             server.PROJECTS_DIR = orig_projects
             server.BACKUP_DIR = orig_backup
             server.dummy_render_mode = orig_dummy
+            try:
+                iso_stack.close()
+            except Exception:
+                pass
+            server_remote_wgp._health_cache.clear()
+            server_remote_wgp._health_cache.update(orig_health_cache)
             tmp_dir.cleanup()
 
         self.addCleanup(_cleanup)

@@ -132,7 +132,7 @@ def prepare_render_execution(
         elif b_tag:
             names = [f"cancel_request_{b_tag}.json"]
         else:
-            names = ["cancel_request.json", "cancel_request_local.json", "cancel_request_fal.json", "cancel_request_minimax.json"]
+            names = ["cancel_request.json", "cancel_request_local.json", "cancel_request_remote_wgp.json", "cancel_request_fal.json", "cancel_request_minimax.json"]
         if b_tag and not stopping_global and siblings_active == 0:
             names.append("cancel_request.json")
         for nm in names:
@@ -165,6 +165,20 @@ def prepare_render_execution(
     clean_cmd_args = [str(a) for a in cmd_args if a is not None and str(a).strip()]
     if getattr(srv, "dummy_render_mode", False) and "--dummy" not in clean_cmd_args:
         clean_cmd_args.append("--dummy")
+    if (
+        getattr(srv, "use_local_wgp_daemon", False)
+        and not getattr(srv, "dummy_render_mode", False)
+        and b_tag in (None, "local")
+    ):
+        try:
+            from work.ui import server_local_daemon as sld
+        except ImportError:
+            import server_local_daemon as sld
+        ld = sld.ensure_local_wgp_daemon(srv)
+        if ld and ld.get("url"):
+            env["LOCAL_WGP_URL"] = ld["url"]
+            if ld.get("token"):
+                env["LOCAL_WGP_TOKEN"] = ld["token"]
     return b_tag, t_stem, py_exec, env, clean_cmd_args
 
 
@@ -305,6 +319,23 @@ def run_anchor_worker(config_path: str, project_slug: str, anchor_args: list[str
                 pass
 
 
+def is_scene_chunk_chain_in_progress(proj_dir: Path, out_fn: str, scene_id: str | None = None) -> bool:
+    """Returns True if `chunk_state.json` still marks this scene's chunk chain incomplete."""
+    sid = str(scene_id or derive_scene_id(out_fn) or "").strip()
+    if not sid:
+        return False
+    p_dir = Path(proj_dir)
+    rdir = resolve_project_dirs(p_dir)["renders"] if resolve_project_dirs else (p_dir / "work" / "renders")
+    cstate_p = rdir / "chunks" / sid / "chunk_state.json"
+    if not cstate_p.is_file():
+        return False
+    try:
+        cdata = json.loads(cstate_p.read_text(encoding="utf-8"))
+        return bool(isinstance(cdata, dict) and cdata.get("in_progress", False))
+    except Exception:
+        return False
+
+
 def run_stitch_worker(config_path: str, project_slug: str) -> bool:
     """Executes master video restitching immediately in a separate thread.
     Does not touch GPU models, does not wait for render locks, and can run
@@ -331,8 +362,21 @@ def run_stitch_worker(config_path: str, project_slug: str) -> bool:
     final_ok = False
     try:
         while True:
-            srv.broadcast_log(f"[MASTER_STITCH_START] {json.dumps({'slug': project_slug})}")
-            srv.broadcast_log("[Studio UI Stitch] >>> Immediate master video restitch initiated...")
+            with stitch_lock:
+                srv.stitch_pending = False
+                pass_render_seq = int(getattr(srv, "_render_stitch_seq", 0))
+                trig_lbl = str(getattr(srv, "_pending_stitch_trigger", "") or "").strip()
+                srv._pending_stitch_trigger = ""
+            if trig_lbl:
+                srv.stitch_progress = {
+                    "pct": 0, "phase": "Starting stitch worker...",
+                    "detail": f"Triggered by completed scene {trig_lbl}...",
+                    "slug": project_slug, "trigger": trig_lbl,
+                }
+            start_payload = {"slug": project_slug, **({"trigger": trig_lbl} if trig_lbl else {})}
+            srv.broadcast_log(f"[MASTER_STITCH_START] {json.dumps(start_payload)}")
+            trig_suffix = f" (triggered by completed scene {trig_lbl})" if trig_lbl else ""
+            srv.broadcast_log(f"[Studio UI Stitch] >>> Immediate master video restitch initiated{trig_suffix}...")
             proc = None
             stitch_succeeded = False
             lock_error_msg = None
@@ -373,6 +417,8 @@ def run_stitch_worker(config_path: str, project_slug: str) -> bool:
                 code = proc.returncode
                 if code == 0 and stitch_succeeded:
                     srv.stitch_error = None
+                    if pass_render_seq > 0:
+                        srv._last_stitched_render_seq = max(int(getattr(srv, "_last_stitched_render_seq", 0)), pass_render_seq)
                     final_ok = True
                     srv.broadcast_log("[Studio UI Stitch] ✅ Master video restitched successfully!")
                     srv.broadcast_log("[MASTER_UPDATED]")
@@ -425,3 +471,55 @@ def run_pipeline_worker(cmd_args: list[str], project_slug: str):
 def run_queue_worker(project_slug: str, force_restart: bool = False, enabled_engines: dict | None = None, max_parallel: dict | None = None):
     """Executes the render queue with independent parallel engine workers and configurable per-engine concurrency."""
     _se().run_multi_engine_queue_worker(_srv(), project_slug, force_restart=force_restart, enabled_engines=enabled_engines, max_parallel=max_parallel)
+
+
+def terminate_killed_render_processes(
+    srv, procs_to_kill: list, active_proj: str | None, targets: tuple[str, ...],
+    target_b: str | None, target_stem: str, killed_stems: list[tuple[str, str]],
+) -> None:
+    """Signals cooperative cancel files and remote/local daemon cancels before terminating process trees."""
+    se = _se()
+    live_procs = [p for p in procs_to_kill if p.poll() is None]
+    cancel_files: list[Path] = []
+    if active_proj and live_procs:
+        for jdir in se._jobs_dirs(srv.PROJECTS_DIR / active_proj):
+            if not jdir.is_dir():
+                continue
+            names: list[str] = []
+            if target_stem and target_b:
+                names.append(f"cancel_request_{target_b}__{target_stem}.json")
+            else:
+                names.extend([f"cancel_request_{b}.json" for b in targets] + [f"cancel_request_{b}__{s}.json" for b, s in killed_stems])
+                if target_b is None:
+                    names.append("cancel_request.json")
+            for nm in dict.fromkeys(names):
+                cf = jdir / nm
+                try:
+                    cf.write_text(json.dumps({"requested_at": time.time(), "reason": "STOPPED BY USER", "backend": target_b or "all"}), encoding="utf-8")
+                    cancel_files.append(cf)
+                except Exception:
+                    pass
+    if target_b in (None, "local") and getattr(srv, "use_local_wgp_daemon", False):
+        try: se._ui_mod("server_local_daemon").cancel_active_local_daemon_job(srv)
+        except Exception: pass
+    if target_b in (None, "remote_wgp") and not getattr(srv, "dummy_render_mode", False):
+        srw = se._ui_mod("server_remote_wgp")
+        had_remote_slot = any(kb == "remote_wgp" for kb, _ in killed_stems)
+        curr_proj = getattr(srv, "render_status", {}).get("current_project")
+        proj_owns_remote = bool(had_remote_slot or (srv.enabled_engines.get("remote_wgp") and curr_proj and (not active_proj or curr_proj == active_proj)))
+        if target_b == "remote_wgp" or (target_b is None and proj_owns_remote):
+            try: srw.cancel_remote_active_job()
+            except Exception: pass
+    if procs_to_kill:
+        lbl = f"{se.ENGINE_LABELS[target_b]} ({target_stem})" if (target_b and target_stem) else (se.ENGINE_LABELS[target_b] if target_b else "all active")
+        srv.broadcast_log(f"[Studio UI] Requesting graceful {lbl} stop & terminating process tree...")
+        if cancel_files:
+            dl = time.time() + 1.5
+            while time.time() < dl and any(p.poll() is None for p in procs_to_kill):
+                time.sleep(0.05)
+        for p in procs_to_kill:
+            se.terminate_proc(srv, p)
+        for cf in cancel_files:
+            try:
+                if cf.exists(): cf.unlink()
+            except Exception: pass

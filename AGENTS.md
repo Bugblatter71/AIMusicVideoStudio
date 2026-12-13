@@ -44,6 +44,10 @@ Instead of scanning large files manually, use our CLI tools and `.agents/skills/
   ```bash
   python .agents/skills/mvg-media-inspector/scripts/inspect_clip.py <path_to_media_or_audio_dir>
   ```
+- **`mvg-compositing-and-transitions`**: Portal/window/mirror/CRT anchor compositing, FL2VA 2-chunk fly-through transitions, and 3-panel visual mask QA (`composite_portal.py`).
+  ```bash
+  python .agents/skills/mvg-compositing-and-transitions/scripts/composite_portal.py --plate <plate> --source <src> --output <out> --preview <qa.jpg>
+  ```
 
 ---
 
@@ -97,7 +101,8 @@ MusicVideoGeneration/
     ├── mvg-new-project-setup/     # Audio phrase analyzer & storyboard project scaffolder
     ├── mvg-prompt-and-asset-craft/# H3 prompts, @characters, markers & anchor craft
     ├── mvg-project-ops/           # Project summary, audit & safe scene editing
-    └── mvg-media-inspector/       # Clip/image/audio metadata & 5-frame filmstrips
+    ├── mvg-media-inspector/       # Clip/image/audio metadata & 5-frame filmstrips
+    └── mvg-compositing-and-transitions/ # Portal/window/CRT compositing & FL2VA transitions
 ```
 
 ---
@@ -120,9 +125,9 @@ MusicVideoGeneration/
    - Keep every `.py`, `.js`, `.html`, `.css` file under `work/` (excluding `Wan2GP`) strictly `< 850` lines.
    - Always preserve re-exports in `work/run_overnight_v3.py` and `work/ui/server.py` so existing batch files and test imports remain 100% functional.
 
-4. **Windows Sandbox Exception — Playwright / Browser E2E Tests**:
-   - **Never run Playwright / browser E2E tests inside the sandbox** (`tests/test_ui_e2e_playwright.py`, `tests/ui_render_queue.spec.js`): Chromium subprocesses and localhost HTTP server binding hang inside the Windows sandbox until canceled.
-   - Always run Playwright E2E commands directly **outside the sandbox** (`BypassSandbox: true`) on the first attempt — do NOT attempt them sandboxed first.
+4. **Windows Sandbox Exception — Playwright / Browser E2E & Localhost Loopback Tests**:
+   - **Never run Playwright / browser E2E or real loopback HTTP tests inside the sandbox** (`tests/test_ui_e2e_playwright.py`, `tests/ui_render_queue.spec.js`, `tests/test_remote_wgp_integration.py`): Chromium subprocesses and localhost HTTP server socket connections fail or hang (`WinError 10013`) inside the Windows sandbox.
+   - Always run those commands directly **outside the sandbox** (`BypassSandbox: true`) on the first attempt — do NOT attempt them sandboxed first.
    - Keep `verify_repo_health.py`, `symbol_index.py`, and non-browser offline unit/regression suites inside the sandbox; run only targeted suites during rapid iteration and the full offline sweep once for final verification.
 
 5. **Prefix-Matchable Repo Script Execution (Avoid Re-Prompting)**:

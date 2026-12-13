@@ -36,6 +36,7 @@ if (!window.state) {
     "js/help_content_workflow.js",
     "js/help_content_subwindows.js",
     "js/help_studio.js",
+    "js/system_ctl.js",
   ];
   scripts.forEach((src) => {
     const el = document.createElement("script");

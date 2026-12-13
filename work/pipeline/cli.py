@@ -201,6 +201,8 @@ def parse_cli_and_config(argv: list[str]):
             cli_backend = "minimax"; i += 1; continue
         if tok.lower() == "--local":
             cli_backend = "local"; i += 1; continue
+        if tok.lower() in ("--remote-wgp", "--remote-gpu", "--remote"):
+            cli_backend = "remote_wgp"; i += 1; continue
         if tok == "--upscale-backend" and i + 1 < len(argv):
             cli_upscale_backend = argv[i + 1]; i += 2; continue
         if tok.lower().startswith("--upscale-backend="):
@@ -259,6 +261,7 @@ def parse_cli_and_config(argv: list[str]):
     cascade_anchors = bool(rc.get("cascade_anchors", True))
     stitch_only = bool(rc.get("stitch_only", False))
     skip_anchors = bool(rc.get("skip_anchors", False)) or cli_skip_anchors
+    activate_ovr: bool | None = None
     sync_only = False
     list_only = False
     dummy_render = (
@@ -291,6 +294,10 @@ def parse_cli_and_config(argv: list[str]):
             ctx.no_stitch = True
         elif tu in ("--NO-QUEUE-SYNC", "NO-QUEUE-SYNC"):
             ctx.no_queue_sync = True
+        elif tu in ("--ACTIVATE-ANCHORS", "ACTIVATE-ANCHORS"):
+            activate_ovr = True
+        elif tu in ("--NO-ACTIVATE-ANCHORS", "NO-ACTIVATE-ANCHORS"):
+            activate_ovr = False
         elif tu in ("--ALL-ANCHORS", "ALL-ANCHORS"):
             force_anchors.append("ALL")
         elif tu in ("--ALL-SCENES", "ALL-SCENES", "--ALL", "ALL"):
@@ -304,6 +311,7 @@ def parse_cli_and_config(argv: list[str]):
         else:
             print(f"[Warning] Unrecognized argument '{raw}' (use --list to see valid Anchor/Scene IDs)", flush=True)
 
+    ctx.activate_anchors = activate_ovr if activate_ovr is not None else (not anchors_only)
     return (
         ctx,
         force_anchors,
@@ -629,12 +637,18 @@ def run_pipeline_command(args: list[str], router_factory=None) -> None:
                     print("\n[Anchors] Skipping Stage 1 anchor checks (single-scene render mode).", flush=True)
                 regen_anchors = set(imported_anchors)
         else:
-            regen_anchors = run_stage1_anchors(ctx, lazy_session, state, stage1_force, dummy_render=dummy_render).union(imported_anchors)
+            regen_anchors = run_stage1_anchors(
+                ctx, lazy_session, state, stage1_force, dummy_render=dummy_render,
+                auto_activate=getattr(ctx, "activate_anchors", True),
+            ).union(imported_anchors)
 
         if anchors_only:
             write_engine_status(ctx, {"state": "idle"}, backend=getattr(ctx, "cli_backend", "") or None)
             print(f"\n[Anchors-Only Mode] Finished anchor processing in {time.time() - t_start:.1f}s.", flush=True)
-            print(f"Preview your updated anchors in: {ctx.anchors_dir}", flush=True)
+            if not getattr(ctx, "activate_anchors", True):
+                print(f"New anchor takes archived in {ctx.anchors_dir / 'takes'} for review (not yet active).", flush=True)
+            else:
+                print(f"Preview your updated anchors in: {ctx.anchors_dir}", flush=True)
             return
 
         scene_meta = run_stage2_scenes(

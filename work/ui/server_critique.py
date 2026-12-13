@@ -109,12 +109,9 @@ def get_vlm_queue_items(srv: Any, slug: str, ctx: Any = None) -> list[dict]:
     critique, vlm_mod = _import_critique()
     if ctx is None:
         try:
-            from server_security import resolve_config_in_project_safe
+            from .server_security import resolve_config_in_project_safe
         except ImportError:
-            try:
-                from work.ui.server_security import resolve_config_in_project_safe
-            except ImportError:
-                from ui.server_security import resolve_config_in_project_safe
+            from server_security import resolve_config_in_project_safe
         cfg_f = resolve_config_in_project_safe(proj_dir)
         if cfg_f is None:
             return []
@@ -190,6 +187,15 @@ def _import_critique():
 
 def is_local_gpu_rendering(srv: Any) -> bool:
     """True when any local GPU render or ad-hoc task is actively using the GPU."""
+    if getattr(srv, "render_daemon_url", ""):
+        try:
+            try: from . import render_client as rc
+            except ImportError: import render_client as rc
+            rem_busy = rc.is_local_gpu_busy(srv)
+            if rem_busy is not None:
+                return bool(rem_busy)
+        except Exception:
+            pass
     lock = getattr(srv, "render_lock", None)
     def _check() -> bool:
         if getattr(srv, "local_adhoc_busy", False):
@@ -376,12 +382,9 @@ def maybe_kick_idle_vlm_drain(srv: Any, proj_dir_or_cfg: str | Path, project_slu
     cfg_f = p if p.is_file() else None
     if cfg_f is None:
         try:
-            from server_security import resolve_config_in_project_safe
+            from .server_security import resolve_config_in_project_safe
         except ImportError:
-            try:
-                from work.ui.server_security import resolve_config_in_project_safe
-            except ImportError:
-                from ui.server_security import resolve_config_in_project_safe
+            from server_security import resolve_config_in_project_safe
         cfg_f = resolve_config_in_project_safe(proj_dir)
     if cfg_f is None:
         return False

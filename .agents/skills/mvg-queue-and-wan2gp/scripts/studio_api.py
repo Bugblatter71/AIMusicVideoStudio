@@ -70,6 +70,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ws = sub.add_parser("wake-status"); p_ws.add_argument("slug", nargs="?")
     p_wt = sub.add_parser("wake-toggle"); p_wt.add_argument("slug"); p_wt.add_argument("state", choices=("on", "off"))
     p_mr = sub.add_parser("mark-reviewed"); p_mr.add_argument("slug"); p_mr.add_argument("json_file", nargs="?")
+    p_lg = sub.add_parser("logs"); p_lg.add_argument("--tail", type=int, default=80); p_lg.add_argument("--grep", default="")
 
     a = ap.parse_args(argv)
     q_slug = urllib.parse.quote(getattr(a, "slug", ""), safe="")
@@ -153,6 +154,28 @@ def main(argv: list[str] | None = None) -> int:
         raw_items = json.loads(Path(a.json_file).read_text(encoding="utf-8")) if a.json_file else []
         items = raw_items.get("items", []) if isinstance(raw_items, dict) else list(raw_items or [])
         out = _req("POST", "/api/agent/wake/mark-reviewed", {"slug": a.slug, "items": items})
+    elif a.cmd == "logs":
+        req = urllib.request.Request(f"{BASE_URL}/api/render/events", method="GET")
+        lines: list[str] = []
+        try:
+            with urllib.request.urlopen(req, timeout=1.0) as resp:
+                while True:
+                    raw = resp.readline()
+                    if not raw:
+                        break
+                    s = raw.decode("utf-8", errors="replace").strip()
+                    if s.startswith("data:"):
+                        try:
+                            lines.append(str(json.loads(s[5:].strip()).get("text") or ""))
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        if a.grep:
+            pat = a.grep.lower()
+            idx_hits = [i for i, l in enumerate(lines) if pat in l.lower()]
+            lines = [f"[{j}] {lines[j]}" for i in idx_hits for j in range(max(0, i - 3), min(len(lines), i + 4))]
+        out = {"total_replayed": len(lines), "lines": lines[-a.tail:]}
     else:
         return 1
 

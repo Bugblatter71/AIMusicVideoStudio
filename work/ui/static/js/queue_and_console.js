@@ -70,14 +70,14 @@ async function loadProjectQueue(slug = state.currentSlug) {
     if (qSeq !== state._queueLoadSeq) return;
     const st = stRes ? await stRes.json().catch(() => null) : null;
     const engStatus = (st && st.engine_status) || json.engine_status || null;
-    const isRunning = Boolean((st && st.running) || (engStatus && engStatus.state === "rendering"));
+    const isRunning = Boolean((st && (st.running || st.queue_worker_active)) || (engStatus && engStatus.state === "rendering") || Object.values(st?.engines || {}).some((e) => e?.running));
     state.isEngineRunning = isRunning;
 
     if (json.success && json.queue) {
       if (!state.sseTaskStatuses) state.sseTaskStatuses = new Map();
 
       // If engine is not running, clear stale SSE overrides so server queue state is authoritative
-      if (!isRunning) {
+      if (!isRunning && !window.hasRemoteWgpBusy?.(st)) {
         if (state.renderTimerInterval) { clearInterval(state.renderTimerInterval); state.renderTimerInterval = null; }
         state.isEngineRunning = false;
         state.activeRenderTask = null;
@@ -102,14 +102,15 @@ async function loadProjectQueue(slug = state.currentSlug) {
         if (state.selectedSceneIdx !== null && state.projectData?.scenes?.[state.selectedSceneIdx]) window.updateInspectorSceneHeader?.(state.projectData.scenes[state.selectedSceneIdx]);
       }
 
+      let activeItem = null;
       if (isRunning) {
-        let activeItem = state.renderQueue.find((t) => t.status === "rendering");
+        activeItem = state.renderQueue.find((t) => t.status === "rendering");
         if (!activeItem && engStatus && engStatus.filename) {
           activeItem = state.renderQueue.find((t) => t.filename === engStatus.filename || t.output_filename === engStatus.filename);
           if (activeItem) activeItem.status = "rendering";
         }
         if (activeItem) {
-          const liveEng = (engStatus && (engStatus.state === "rendering" || engStatus.state === "cancelling")) ? engStatus : null;
+          const engStem = engStatus?.output_filename || String(engStatus?.filename || "").replace(/\.(mp4|jpg|png|webp)$/i, ""), liveEng = (engStatus && (engStatus.state === "rendering" || engStatus.state === "cancelling") && (!engStatus.filename || !activeItem.filename || engStatus.filename === activeItem.filename || engStem === activeItem.output_filename)) ? engStatus : null;
           state.activeRenderTask = {
             idx: activeItem.idx, total: activeItem.total || state.renderQueue.length,
             filename: activeItem.filename, reason: activeItem.reason || liveEng?.reason, active_chunk: activeItem.active_chunk || liveEng?.active_chunk,
@@ -126,19 +127,17 @@ async function loadProjectQueue(slug = state.currentSlug) {
             window_count: activeItem.window_count ?? liveEng?.window_count ?? state.activeRenderTask?.window_count,
             started_at: liveEng?.started_at || state.activeRenderTask?.started_at || null,
           };
-          if (!syncRenderStartTime(liveEng, activeItem.filename || "") && !state.renderStartTime) {
-            state.renderStartTime = Date.now();
-          }
-          if (!state.renderTimerInterval) {
-            state.renderTimerInterval = setInterval(updateRenderTimer, 1000);
-          }
+          if (!syncRenderStartTime(liveEng, activeItem.filename || "") && !state.renderStartTime) state.renderStartTime = Date.now();
         }
+        if (!state.renderStartTime) state.renderStartTime = (engStatus?.started_at ? Number(engStatus.started_at) * 1000 : Date.now());
       }
-
+      if ((isRunning || window.hasRemoteWgpBusy?.(st)) && !state.renderTimerInterval) {
+        state.renderTimerInterval = setInterval(updateRenderTimer, 1000);
+      }
       if (st) window.syncMultiEngineStatusUI?.(st);
       renderQueueUI();
       window.syncSeamlessChainLive?.(engStatus || activeItem || {}, "load");
-      if (isRunning && state.renderStartTime) updateRenderTimer(true);
+      if (state.renderTimerInterval) updateRenderTimer(true);
     }
   } catch (err) {
     console.warn("Failed to load project queue:", err);
@@ -404,7 +403,7 @@ function handleQueueSSEEvent(line, evSlug = "") { if (window.isQueueEventForCurr
 
     if (tag === "[QUEUE_ACTIVE]") {
       state.isEngineRunning = true;
-      const evBackend = payload.backend || "local";
+      const evBackend = window._resolveSseBackend?.(payload) || payload.backend || "local";
       state.activeRenderTask = payload;
       if (!syncRenderStartTime(payload, fnKey)) {
         if (!state.renderStartTime || (state._authoritativeStartFilename && fnKey && state._authoritativeStartFilename !== fnKey)) {
@@ -441,7 +440,7 @@ function handleQueueSSEEvent(line, evSlug = "") { if (window.isQueueEventForCurr
           raw_phase: payload.raw_phase, window_index: payload.window_index, window_count: payload.window_count,
         });
       }
-      const match = findQueueItem() || state.renderQueue.find((t) => t.status === "rendering");
+      const match = fnKey ? findQueueItem() : state.renderQueue.find((t) => t.status === "rendering");
       if (match) {
         Object.assign(match, {
           pct: payload.pct, window_pct: payload.window_pct !== undefined ? payload.window_pct : payload.pct,
@@ -534,7 +533,7 @@ function renderClockAndEta() {
   if (timerEl) timerEl.textContent = `⏱ ${String(Math.floor(elapsedSec / 60)).padStart(2, "0")}:${String(elapsedSec % 60).padStart(2, "0")}`;
   const etaBadgeEl = document.getElementById("activeTaskEtaBadge");
   if (etaBadgeEl && state.activeRenderTask && typeof formatDurationEstimate === "function") {
-    const actItem = (state.renderQueue || []).find((x) => x.filename === state.activeRenderTask.filename) || (state.renderQueue || []).find((x) => x.status === "rendering");
+    const actItem = state.activeRenderTask.filename ? (state.renderQueue || []).find((x) => x.filename === state.activeRenderTask.filename) : (state.renderQueue || []).find((x) => x.status === "rendering");
     const _qEst = actItem ? window.resolveQueueItemEstimate?.(actItem, state.projectData?.scenes?.find((s) => s.id === actItem.scene_id), false) : null;
     const baseEst = Number(_qEst?.seconds || actItem?.estimated_seconds || 0);
     if (baseEst > 0) {
@@ -552,7 +551,7 @@ function renderClockAndEta() {
 }
 
 async function updateRenderTimer(skipPoll = false) {
-  if (!state.renderStartTime) return;
+  if (!state.renderStartTime && !state.isEngineRunning && !window.hasRemoteWgpBusy?.(state.renderStatus)) return;
   renderClockAndEta();
   if (!skipPoll && !state._pollingEngineStatus) {
     state._pollingEngineStatus = true;
@@ -583,10 +582,18 @@ async function updateRenderTimer(skipPoll = false) {
     } finally { state._pollingEngineStatus = false; }
   }
 }
+window.updateRenderTimer = updateRenderTimer;
 
 function initLogStream() {
   if (state.eventSource) { try { state.eventSource.close(); } catch (e) {} }
   const es = new EventSource("/api/render/events"), term = document.getElementById("terminalOutput");
+  let _sseWasLost = false;
+  es.onopen = () => {
+    if (_sseWasLost) {
+      _sseWasLost = false;
+      if (state.currentSlug) loadProjectQueue(state.currentSlug);
+    }
+  };
   es.onmessage = (e) => {
     try {
       const data = JSON.parse(e.data);
@@ -612,7 +619,7 @@ function initLogStream() {
       if (data.done) { resetEngineUI(); refreshProjectAssets(true); }
     } catch (err) { console.error("SSE parse error:", err); }
   };
-  es.onerror = () => { console.warn("SSE connection status change or reconnecting..."); };
+  es.onerror = () => { _sseWasLost = true; console.warn("SSE connection status change or reconnecting..."); };
   state.eventSource = es;
 }
 

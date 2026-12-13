@@ -2223,6 +2223,136 @@ for (const f of ['state_and_utils.js','markers_and_prompts.js','duet_repair.js',
         finally:
             server.PROJECTS_DIR = orig_pdir
 
+    def test_28_revert_pinned_take_survives_anchor_edit_and_vault_collision(self):
+        """Regression (S02 Take 12): restoring an older take after anchor cleanup or chunk cache updates stays pinned."""
+        import server
+        from pipeline.media_utils import _file_sha256
+        from pipeline.stage2_hashes import compute_project_task_hashes
+        from pipeline.stage2_scenes import run_stage2_scenes
+        from pipeline.wgp_bridge import LazyWgpSession
+
+        orig_pdir = server.PROJECTS_DIR
+        server.PROJECTS_DIR = Path(self.test_dir)
+        try:
+            cfg = json.loads(self.config_file.read_text(encoding="utf-8"))
+            s01 = cfg["scenes"][0]
+            s01.update({
+                "mode": "solo", "output_name": "S01_solo", "start": 0.0, "end": 4.0,
+                "anchor": "A01_vocalist.jpg", "prompt": "Bustling factory scene", "seed": 85106,
+                "resolution": "768x432",
+                "chunks": [
+                    {"id": "c01", "start_offset": 0.0, "end_offset": 2.0, "prompt": "Chunk 1 bustling", "seed": 85106},
+                    {"id": "c02", "start_offset": 2.0, "end_offset": 4.0, "prompt": "Chunk 2 steaming", "seed": 85107},
+                ],
+            })
+            self.config_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+            now = time.time()
+            os.utime(str(self.anchor_file), (now - 120.0, now - 120.0))
+            out_name = "S01_solo_768x432"
+            s01_render = self.renders_dir / f"{out_name}.mp4"
+            ctx1 = ProjectContext(self.config_file)
+            h_t1 = compute_project_task_hashes(ctx1)[out_name][0]
+            st1 = json.loads(self.state_hashes_file.read_text(encoding="utf-8"))
+            st1.setdefault("anchor_file_hashes", {})["A01"] = _file_sha256(self.anchor_file)
+            s01_render.write_bytes(b"take12_old_anchor_clip_" + b"a" * 60000)
+            os.utime(str(s01_render), (now - 90.0, now - 90.0))
+            tk1 = after_scene_render(
+                ctx1, s01, pass_num=None, out_name=out_name, out_mp4=s01_render,
+                t_hash=h_t1, t_dict=dict(s01), elapsed=25.0, state=st1, created_at=now - 90.0,
+            )
+            st1["tasks"][out_name] = st1["task_hashes"][out_name] = h_t1
+            save_state_hashes_data(self.proj_dir, st1)
+
+            # Edit anchor A01 on disk and render Take 2 with identical scene prompt & seed
+            self.anchor_file.write_bytes(b"CLEANED_A01_BORDERLESS_" + b"c" * 4096)
+            os.utime(str(self.anchor_file), (now - 30.0, now - 30.0))
+            ctx2 = ProjectContext(self.config_file)
+            h_t2 = compute_project_task_hashes(ctx2)[out_name][0]
+            self.assertNotEqual(h_t1, h_t2)
+            before_scene_render(ctx2, s01, out_name, s01_render, st1)
+            s01_render.write_bytes(b"take13_cleaned_anchor_clip_" + b"b" * 60000)
+            os.utime(str(s01_render), (now - 10.0, now - 10.0))
+            tk2 = after_scene_render(
+                ctx2, s01, pass_num=None, out_name=out_name, out_mp4=s01_render,
+                t_hash=h_t2, t_dict=dict(s01), elapsed=28.0, state=st1, created_at=now - 10.0,
+            )
+            st2 = ctx2.load_state_hashes()
+            st2["tasks"][out_name] = st2["task_hashes"][out_name] = h_t2
+            st2.setdefault("anchor_file_hashes", {})["A01"] = _file_sha256(self.anchor_file)
+            ctx2.save_state_hashes(st2)
+
+            # Seed stale chunk cache belonging to Take 2 (different hash/mtime than Take 1)
+            cdir = self.renders_dir / "chunks" / "S01"
+            cdir.mkdir(parents=True, exist_ok=True)
+            for cid in ("c01", "c02"):
+                (cdir / f"{out_name}__{cid}.mp4").write_bytes(b"c" * 5000)
+                if cid == "c01":
+                    (cdir / f"{out_name}__{cid}_tail.mp4").write_bytes(b"t" * 5000)
+            (cdir / "chunk_state.json").write_text(json.dumps({
+                "in_progress": False, "complete": True, "scene_hash": h_t2,
+                "chunks": {
+                    "c01": {"hash": "1111111111111111", "hash_v": 2, "start_offset": 0.0, "end_offset": 2.0},
+                    "c02": {"hash": "2222222222222222", "hash_v": 2, "start_offset": 2.0, "end_offset": 4.0},
+                },
+            }), encoding="utf-8")
+
+            # User clicks Restore Take 1 (pre-cleanup anchor) via API -> triggers compute_fast_project_queue(force_recheck=True)
+            h_act = DummyRequestHandler()
+            handle_takes_api(h_act, "activate", body={"project": "test_slug", "scene_id": "S01", "take_id": tk1["take_id"]})
+            self.assertEqual(h_act.sent_status, HTTPStatus.OK, msg=str(h_act.sent_json_data))
+
+            # Active take must stay on Take 1 (not auto-switched back to Take 2) and remain UP-TO-DATE
+            mf_now = load_takes_manifest(self.proj_dir)
+            self.assertEqual(mf_now["scenes"]["S01"]["active_take_id"], tk1["take_id"])
+            self.assertTrue(s01_render.read_bytes().startswith(b"take12_old_anchor_clip_"))
+            self.assertFalse(try_auto_promote_vault_hit(self.proj_dir, self.config_file, "S01", None, h_t2, curr_hashes=(h_t2,)))
+
+            q = server.compute_fast_project_queue("test_slug", force_recheck=True)
+            q_s01 = next(x for x in q if x.get("scene_id") == "S01")
+            self.assertEqual(q_s01["status"], "completed", msg=f"Unexpected queue item: {q_s01}")
+            self.assertFalse(q_s01["needs_render"])
+
+            # Direct Stage 2 check (no_stitch) must also preserve the restored take rather than re-rendering
+            run_stage2_scenes(ProjectContext(self.config_file), LazyWgpSession(ProjectContext(self.config_file)), ctx2.load_state_hashes(), force_scenes=[], regenerated_anchors=set(), dummy_render=True, no_stitch=True)
+            self.assertTrue(s01_render.read_bytes().startswith(b"take12_old_anchor_clip_"))
+
+            # Subsequent chunk edit AFTER restoring must expire the pin and queue re-render cleanly
+            cfg_edit = json.loads(self.config_file.read_text(encoding="utf-8"))
+            cfg_edit["scenes"][0]["chunks"][0]["prompt"] = "Chunk 1 modified after restore"
+            self.config_file.write_text(json.dumps(cfg_edit, indent=2), encoding="utf-8")
+            q_edited = server.compute_fast_project_queue("test_slug", force_recheck=True)
+            q_s01_edited = next(x for x in q_edited if x.get("scene_id") == "S01")
+            self.assertEqual(q_s01_edited["status"], "queued")
+            self.assertTrue(q_s01_edited["needs_render"])
+        finally:
+            server.PROJECTS_DIR = orig_pdir
+
+    def test_29_activate_take_rejected_while_scene_actively_rendering(self):
+        """Activating a take returns 409 Conflict if that scene/pass is actively rendering on an engine."""
+        from unittest import mock
+        import server
+
+        orig_pdir = server.PROJECTS_DIR
+        server.PROJECTS_DIR = Path(self.test_dir)
+        try:
+            s01_render = self.renders_dir / "S01_solo_768x432.mp4"
+            s01_render.write_bytes(b"take1_" + b"x" * 60000)
+            mf = ensure_baseline_takes_seeded(self.proj_dir, self.config_file)
+            tid = mf["scenes"]["S01"]["takes"][0]["take_id"]
+            cfg_before = self.config_file.read_text(encoding="utf-8")
+
+            with mock.patch.object(server, "active_rendering_map", create=True, return_value=(True, {
+                "S01_solo_768x432": {"state": "rendering", "backend": "local", "stage": "scene", "scene_id": "S01"}
+            })):
+                h_act = DummyRequestHandler()
+                handle_takes_api(h_act, "activate", body={"project": "test_slug", "scene_id": "S01", "take_id": tid})
+            self.assertEqual(h_act.sent_status, HTTPStatus.CONFLICT)
+            self.assertIn("currently rendering", str(h_act.sent_error or "").lower())
+            self.assertEqual(self.config_file.read_text(encoding="utf-8"), cfg_before)
+        finally:
+            server.PROJECTS_DIR = orig_pdir
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -159,22 +159,26 @@ def find_ref_tags(prompt: str) -> list[int]:
 def resolve_scene_refs(
     prompt: str,
     ref_list: list[Path | str] | None,
+    *,
+    include_untagged: bool = False,
 ) -> tuple[list[Path], dict[int, int]]:
     """
     Given an expanded prompt and a list of available reference image paths,
-    resolves which references are actually cited via <imageN>.
+    resolves which references are cited via <imageN> (or all existing explicit refs
+    when `include_untagged=True` and no <imageN> tags appear).
     Returns (selected_paths, tag_to_picture_map).
     Picture numbers begin at 2 (since <Picture 1> is the starting frame anchor).
     """
     tags = find_ref_tags(prompt)
-    if not tags or not ref_list:
+    if not ref_list or (not tags and not include_untagged):
         return [], {}
 
     selected_paths: list[Path] = []
     path_to_pic: dict[str, int] = {}
     tag_to_pic: dict[int, int] = {}
 
-    for t in tags:
+    indices = tags if tags else list(range(1, len(ref_list) + 1))
+    for t in indices:
         idx = t - 1
         if 0 <= idx < len(ref_list):
             raw_p = ref_list[idx]
@@ -184,7 +188,9 @@ def resolve_scene_refs(
                 p_key = str(p_resolved).lower()
                 if p_key not in path_to_pic:
                     if len(selected_paths) >= 9:
-                        raise ValueError("MiniMax H3 Ref2VA accepts at most 9 reference images (got >9)")
+                        if tags:
+                            raise ValueError("MiniMax H3 Ref2VA accepts at most 9 reference images (got >9)")
+                        break
                     selected_paths.append(p)
                     pic_num = 1 + len(selected_paths)
                     path_to_pic[p_key] = pic_num
@@ -218,14 +224,15 @@ def strip_dangling_ref_tags(prompt: str) -> str:
     return cleaned.strip()
 
 
-def build_ref2va_prompt(prompt: str, mapping: dict[int, int]) -> str:
+def build_ref2va_prompt(prompt: str, mapping: dict[int, int], *, include_untagged: bool = False) -> str:
     """
     Transforms an FL2VA structured prompt into Ref2VA's native six-section prompt:
     subject_definitions, summary, retention_analysis, detailed_description,
     overall_soundscape, non_diegetic_music.
     Ensures zero internal blank lines so sliding windows are never unintentionally broken.
     """
-    remapped = remap_ref_tags_to_pictures(prompt, mapping)
+    had_tags = bool(find_ref_tags(prompt))
+    remapped = remap_ref_tags_to_pictures(prompt, mapping) if had_tags else prompt
     lines = [l.strip() for l in remapped.splitlines() if l.strip()]
 
     first_frame_line = ""
@@ -293,10 +300,18 @@ def build_ref2va_prompt(prompt: str, mapping: dict[int, int]) -> str:
     other_pics = [p for p in pic_numbers if p not in male_pics and p not in female_pics]
     if other_pics and not subj_defs:
         pics_str = " and ".join(f"<Picture {p}>" for p in other_pics)
-        subj_defs.append(f"<Subject 1> is the character from {pics_str}, preserving recognizable facial identity.")
-        retention_lines.append(
-            "<Subject 1> (appears in [Shot 1]): attribute_transfer - facial features and hair; wardrobe and lighting follow <Picture 1>."
-        )
+        if include_untagged and not had_tags:
+            subj_defs.append(
+                f"<Subject 1> is the additional scene, prop, or styling reference shown in {pics_str}, preserving distinctive visual details and appearance."
+            )
+            retention_lines.append(
+                f"<Subject 1> (referenced in [Shot 1]): scene_reference - key environment, styling, and subject details follow {pics_str}; composition and shot flow integrate smoothly from <Picture 1>."
+            )
+        else:
+            subj_defs.append(f"<Subject 1> is the character from {pics_str}, preserving recognizable facial identity.")
+            retention_lines.append(
+                "<Subject 1> (appears in [Shot 1]): attribute_transfer - facial features and hair; wardrobe and lighting follow <Picture 1>."
+            )
 
     sections = [
         first_frame_line,
@@ -560,4 +575,69 @@ def resolve_scene_negative_prompt(
     effective = ", ".join(deduped)
     custom_sig = f"{mode}:{scene_combined}"
     return effective, custom_sig
+
+
+def resolve_explicit_image_refs(
+    project_dir: Path,
+    sc: dict | None = None,
+    ch: dict | None = None,
+    vshared: dict | None = None,
+) -> tuple[bool, list[Path]]:
+    """Returns `(is_explicit, resolved_paths)` when chunk, scene, or shared config sets explicit `image_refs`."""
+    from .media_utils import resolve_path
+
+    if isinstance(ch, dict) and "image_refs" in ch:
+        raw = ch.get("image_refs") or []
+        return True, [resolve_path(project_dir, p) for p in raw if p]
+    if isinstance(sc, dict) and "image_refs" in sc:
+        raw = sc.get("image_refs") or []
+        return True, [resolve_path(project_dir, p) for p in raw if p]
+    if isinstance(vshared, dict) and vshared.get("image_refs"):
+        raw = vshared.get("image_refs") or []
+        return True, [resolve_path(project_dir, p) for p in raw if p]
+    return False, []
+
+
+def resolve_ref2va_task_inputs(
+    prompt: str,
+    expanded: str,
+    *,
+    tag_lookup: dict[str, dict] | None,
+    supports_refs: bool,
+    fallback_refs: list[Path | str] | None = None,
+    explicit_refs: list[Path | str] | None = None,
+    has_explicit: bool = False,
+    has_end: bool = False,
+    prompt_style: str = "h3",
+    variables: dict[str, str] | None = None,
+) -> tuple[str, list[Path], list[Path]]:
+    """Shared Ref2VA/character compiler returning `(compiled_prompt, resolved_existing_refs, missing_explicit_refs)`."""
+    from .characters import compile_character_prompt, find_prompt_entities
+
+    adapted_fallback = adapt_video_prompt(expanded, prompt_style)
+    exp_list = [Path(p) for p in (explicit_refs or ())] if has_explicit else []
+    missing_explicit = [p for p in exp_list if not p.exists()] if supports_refs else []
+    has_at = bool(re.search(r"@[a-zA-Z0-9_-]+", prompt or "") or re.search(r"@[a-zA-Z0-9_-]+", expanded or ""))
+    has_ent = bool(tag_lookup and (find_prompt_entities(prompt, tag_lookup) or find_prompt_entities(expanded, tag_lookup)))
+
+    if tag_lookup and (has_at or (supports_refs and has_ent)):
+        use_raw = bool(find_prompt_entities(prompt, tag_lookup) or re.search(r"@[a-zA-Z0-9_-]+", prompt or ""))
+        src_p = prompt if use_raw else expanded
+        compiled, resolved_refs = compile_character_prompt(
+            src_p, tag_lookup, supports_refs=supports_refs,
+            fallback_refs=fallback_refs, has_end=has_end,
+            extra_refs=exp_list if has_explicit else None,
+        )
+        if variables and "{" in compiled:
+            compiled = expand_variables(compiled, variables)
+        out_p = compiled if supports_refs else adapt_video_prompt(compiled, prompt_style)
+        return out_p, [Path(p) for p in resolved_refs], missing_explicit
+
+    cand = exp_list if has_explicit else ([Path(p) for p in fallback_refs] if fallback_refs else [])
+    if supports_refs and cand:
+        resolved_refs, ref_map = resolve_scene_refs(expanded, cand, include_untagged=has_explicit)
+        if resolved_refs:
+            return build_ref2va_prompt(expanded, ref_map, include_untagged=has_explicit), resolved_refs, missing_explicit
+
+    return strip_dangling_ref_tags(adapted_fallback), [], missing_explicit
 

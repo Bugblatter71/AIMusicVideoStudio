@@ -33,7 +33,12 @@ from .seam_normalize import (
 from .seam_pipeline import (
     ChunkNormPipeline,
     chunk_paths as _chunk_paths,
+    collect_scene_chunk_anchor_paths as _collect_chunk_anchor_paths,
+    compute_chunk_render_hash as _compute_chunk_render_hash,
+    compute_chunk_step_params as _compute_chunk_step_params,
     gen_chunk_strip as _gen_chunk_strip,
+    is_previous_chain_run_complete as _is_prev_chain_complete,
+    mark_chunk_state_flag as _mark_chunk_state_flag,
 )
 from .takes import (
     after_scene_render,
@@ -69,21 +74,20 @@ def supports_video_continuation(rspec: dict | None, sc: dict | None = None, back
 
 
 def resolve_overlap_frames(rspec: dict | None, seam_settings: dict | None = None) -> int:
-    """Returns model-compatible overlap frame count (`1+17n` for H3, `1+8n` for LTX-2/Wan)."""
+    """Returns model-compatible overlap frame count (`1+17n` H3, `1+8n` LTX-2, or `1` for Wan 2.2 / 1-frame models)."""
     spec = rspec or {}
     mtype = str(spec.get("model_type") or "").lower()
+    spec_ov = spec.get("sliding_window_overlap")
     cfg = normalize_seam_settings(seam_settings)
     req = int(cfg["overlap_frames"])
     if "minimax_h3" in mtype or "h3" in mtype:
         valid = (18, 35, 52)
-        if req <= 0:
-            return 18
-        return min(valid, key=lambda v: abs(v - req))
+        return 18 if req <= 0 else min(valid, key=lambda v: abs(v - req))
     if "ltx2" in mtype:
         valid = (9, 17, 25, 33)
-        if req <= 0:
-            return 9
-        return min(valid, key=lambda v: abs(v - req))
+        return 9 if req <= 0 else min(valid, key=lambda v: abs(v - req))
+    if (spec_ov is not None and int(spec_ov) == 1) or any(k in mtype for k in ("i2v_2_2", "ti2v_2_2", "_2_2", "wan_5b")):
+        return 1
     valid_w = (9, 17, 25)
     return 9 if req <= 0 else min(valid_w, key=lambda v: abs(v - req))
 
@@ -147,13 +151,11 @@ def resolve_upstream_clip_and_tail(ctx: Any, upstream_sc: dict, overlap_frames: 
     return up_clip, tail_path
 
 
-def configure_continuation_task(
-    task: dict,
-    video_source: Path,
-    overlap_frames: int,
-    has_end: bool = False,
-) -> dict:
-    """Switches a video task from static `image_start` to native Wan2GP `video_source` continuation."""
+def configure_continuation_task(task: dict, video_source: Path, overlap_frames: int, has_end: bool = False) -> dict:
+    """Switches a video task to Wan2GP `video_source` continuation (1-frame overlap -> last-frame `image_start`)."""
+    from .continuation_frame import apply_single_frame_continuation
+    if int(overlap_frames) <= 1 and apply_single_frame_continuation(task, video_source, has_end):
+        return task
     task.pop("image_start", None)
     task["image_prompt_type"] = "VE" if (has_end and task.get("image_end")) else "V"
     task["video_source"] = str(video_source)
@@ -192,6 +194,7 @@ def compute_scene_chain_hash_extras(ctx: Any, sc: dict, vrspec: dict | None = No
                 **({"a": str(c["anchor"])} if str(c.get("anchor") or "").strip() else {}),
                 **({"ae": str(c["anchor_end"])} if str(c.get("anchor_end") or "").strip() else {}),
                 **({"st": str(c["stem"])} if str(c.get("stem") or "").strip() else {}),
+                **({"ir": c["image_refs"]} if c.get("image_refs") else {}),
             }
             for i, c in enumerate(chunks, 1)
             if isinstance(c, dict)
@@ -202,7 +205,6 @@ def compute_scene_chain_hash_extras(ctx: Any, sc: dict, vrspec: dict | None = No
 def build_subdivided_chunks(sc: dict, count_or_dur: float | int, by_duration: bool = False) -> list[dict]:
     """Generates contiguous sub-chunks partitioning `[0, sc.end - sc.start]`."""
     dur = max(0.5, float(sc.get("end", 0.0)) - float(sc.get("start", 0.0)))
-    base_seed = int(sc.get("seed") if sc.get("seed") is not None else 1000)
     if by_duration:
         step = max(1.0, float(count_or_dur or 5.0))
         bounds = []
@@ -218,7 +220,7 @@ def build_subdivided_chunks(sc: dict, count_or_dur: float | int, by_duration: bo
         step = dur / n
         bounds = [(round(i * step, 2), round(dur if i == n - 1 else (i + 1) * step, 2)) for i in range(n)]
     return [
-        {"id": f"c{i:02d}", "start_offset": s, "end_offset": e, "prompt": "", "seed": base_seed + (i - 1)}
+        {"id": f"c{i:02d}", "start_offset": s, "end_offset": e, "prompt": "", "seed": None}
         for i, (s, e) in enumerate(bounds, 1)
     ]
 
@@ -245,7 +247,8 @@ def render_scene_chunks(
     if not chunks:
         raise ValueError(f"Scene {sid} has no valid chunks.")
 
-    ok_cont, err_cont = supports_video_continuation(vrspec, sc=sc, backend=str(t_parent.get("_backend") or "local"))
+    task_backend = str(t_parent.get("_backend") or t_parent.get("backend") or getattr(ctx, "cli_backend", "") or "local").strip().lower()
+    ok_cont, err_cont = supports_video_continuation(vrspec, sc=sc, backend=task_backend)
     if not ok_cont:
         raise RuntimeError(err_cont)
 
@@ -277,11 +280,16 @@ def render_scene_chunks(
     t_overall_start = time.time()
     stem_a, stem_b = _stem_for_scene(sc)
     raw_base_prompt = compile_modular_scene_prompt(sc, pass_num=None)
+    out_existed_before = out_mp4.is_file() and out_mp4.stat().st_size > 1000
+    force_all_chunks = bool(
+        from_cid == "" and reason.strip().upper() == "FORCED"
+        and _is_prev_chain_complete(cstate, chunks, t_hash, out_existed_before, ctx, sid, out_name)
+    )
 
     before_scene_render(ctx, sc, out_name, out_mp4, state)
     norm_pipe = ChunkNormPipeline(ctx.ffmpeg, cdir, seam_settings=seam_cfg)
     try:
-        session = None if dummy_render else resolve_session_for_backend(lazy_session, "local")
+        session = None if dummy_render else resolve_session_for_backend(lazy_session, task_backend)
 
         prev_tail: Path | None = upstream_tail
         cut_indices: set[int] = set()
@@ -291,44 +299,31 @@ def render_scene_chunks(
                 force_downstream = True
 
             cp = _chunk_paths(ctx, sid, out_name, cid)
-            is_first, is_last = (c_idx == 1), (c_idx == len(chunks))
-            ch_start, ch_end, force_cut = resolve_chunk_anchors(ctx, ch, is_last, anchor_start, anchor_end)
+            has_prev_tail = bool(prev_tail is not None and prev_tail.is_file())
+            prm = _compute_chunk_step_params(
+                ctx, sc, ch, c_idx, len(chunks), vrspec, fps, head_pad, tail_pad, sc_start,
+                base_seed, stem_a, stem_b, raw_base_prompt, anchor_start, anchor_end,
+                overlap_frames, has_prev_tail,
+            )
+            is_last, ch_start, ch_end = prm["is_last"], prm["ch_start"], prm["ch_end"]
+            force_cut, use_cont = prm["force_cut"], prm["use_cont"]
             if force_cut and c_idx > 1:
                 cut_indices.add(c_idx)
-            use_cont = bool(not force_cut and prev_tail is not None and prev_tail.is_file())
-            c_abs_s = max(0.0, sc_start + float(ch.get("start_offset", 0.0)) - (head_pad if is_first else 0.0))
-            c_abs_e = sc_start + float(ch.get("end_offset", 5.0)) + (tail_pad if is_last else 0.0)
-            c_start_f, c_end_f = int(round(c_abs_s * fps)), int(round(c_abs_e * fps))
-            target_chunk_frames = max(2, c_end_f - c_start_f)
-            c_new_dur = target_chunk_frames / max(1.0, fps)
-
-            eff_ov = overlap_frames if use_cont else 0
-            req_dur = c_new_dur + (eff_ov / fps)
-            v_frames = ctx.valid_video_frames(req_dur, vrspec)
-            if use_cont and v_frames <= eff_ov + 4:
-                v_frames = ctx.valid_video_frames(req_dur + 0.5, vrspec)
-            gen_dur = v_frames / fps
-            audio_s = max(0.0, (c_start_f - eff_ov) / max(1.0, fps))
-
-            c_prompt_raw = str(ch.get("prompt") or "").strip() or raw_base_prompt
-            c_prompt = resolve_marker_prompt(c_prompt_raw, audio_s, ctx.markers, fps=fps)
-            c_seed = int(ch.get("seed") if ch.get("seed") is not None else (base_seed + c_idx - 1))
-            c_refs = ctx.resolve_scene_image_refs(sc, c_prompt_raw)
-
-            ch_st = str(ch.get("stem") or "").strip()
-            eff_a, eff_b = (ch_st, "") if ch_st else (stem_a, stem_b)
+            target_chunk_frames, c_new_dur = prm["target_frames"], prm["dur"]
+            eff_ov, v_frames, gen_dur, audio_s = prm["eff_ov"], prm["v_frames"], prm["gen_dur"], prm["audio_s"]
+            c_prompt_raw, c_prompt, c_seed, c_refs = prm["c_prompt_raw"], prm["c_prompt"], prm["c_seed"], prm["c_refs"]
+            eff_a, eff_b = prm["eff_a"], prm["eff_b"]
             up_tail_hash = _file_sha256(prev_tail) if use_cont else (f"anchor:{_file_sha256(ch_start)}" if ch_start.is_file() else "none")
-            ch_hash_payload = {
-                "cid": cid, "res": res_str, "model": t_parent.get("model_type"), "prompt": c_prompt, "seed": c_seed,
-                "vframes": v_frames, "tf": target_chunk_frames, "ov": eff_ov, "up": up_tail_hash,
-                "end_a": _file_sha256(ch_end) if (ch_end and ch_end.is_file()) else "", "refs": [str(r) for r in c_refs],
-                **({"st": ch_st} if ch_st else {}),
-            }
-            ch_hash = _sha256(ch_hash_payload)
+            ch_hash = _compute_chunk_render_hash(
+                ctx, sc, ch, vrspec, res_str, t_parent.get("model_type"),
+                c_prompt_raw, c_prompt, c_seed, c_refs, ch_start, ch_end,
+                v_frames, target_chunk_frames, eff_ov, up_tail_hash,
+                eff_a, eff_b, audio_s, gen_dur, task_backend,
+            )
             stored_entry = (cstate.get("chunks") or {}).get(cid) or {}
             can_reuse = (
                 not force_downstream
-                and not (from_cid == "" and "FORCED" in reason.upper())
+                and not force_all_chunks
                 and stored_entry.get("hash") == ch_hash
                 and cp["mp4"].is_file() and cp["mp4"].stat().st_size > 1000
                 and (is_last or (cp["tail"].is_file() and cp["tail"].stat().st_size > 500))
@@ -338,10 +333,16 @@ def render_scene_chunks(
                 print(f"      [{sid} {cid} ({c_idx}/{len(chunks)})] UP-TO-DATE — skipping.", flush=True)
                 chunk_mp4s.append(cp["mp4"])
                 norm_pipe.enqueue(c_idx, cp["mp4"], is_cut=(c_idx in cut_indices))
-                prev_tail = cp["tail"] if cp["tail"].is_file() else None
+                if not is_last:
+                    t_cur = cp["tail"] if cp["tail"].is_file() else None
+                    t_ok = bool(t_cur and int(probe_video_frames(ctx.ffmpeg, t_cur) or 0) == int(overlap_frames))
+                    prev_tail = t_cur if t_ok else extract_lossless_tail(ctx.ffmpeg, cp["mp4"], overlap_frames, cp["tail"])
+                else:
+                    prev_tail = None
                 continue
 
             force_downstream = True
+            _mark_chunk_state_flag(cstate, cstate_file, in_progress=True)
             wav_path = ctx.resolve_scene_stereo_audio(f"{sid}_{cid}", eff_a, eff_b, audio_s, gen_dur, v_frames) if eff_b else ctx.resolve_scene_audio(f"{sid}_{cid}", eff_a, audio_s, gen_dur, v_frames)
 
             c_task = ctx.make_video_task(
@@ -355,6 +356,7 @@ def render_scene_chunks(
                 image_refs=c_refs,
                 image_end=ch_end,
                 sc=sc,
+                ch=ch,
                 pass_num=None,
                 video_source=(prev_tail if use_cont else None),
                 overlap_frames=(eff_ov if use_cont else None),
@@ -368,7 +370,7 @@ def render_scene_chunks(
                 queue_item["step"] = 0
                 if sync_queue_fn is not None:
                     sync_queue_fn()
-            write_engine_status(ctx, {"state": "rendering", "phase": "starting", "raw_phase": f"Starting {cid.upper()}...", "pct": 0.0, "step": None, "total_steps": None, "chunk_id": cid, "chunk_index": c_idx, "chunk_total": len(chunks), "reason": chunk_reason, "filename": f"{out_name}.mp4", "output_filename": out_name}, backend="local", task_stem=out_name)
+            write_engine_status(ctx, {"state": "rendering", "phase": "starting", "raw_phase": f"Starting {cid.upper()}...", "pct": 0.0, "step": None, "total_steps": None, "chunk_id": cid, "chunk_index": c_idx, "chunk_total": len(chunks), "reason": chunk_reason, "filename": f"{out_name}.mp4", "output_filename": out_name}, backend=task_backend, task_stem=out_name)
             print(
                 f"[CHUNKS_UPDATED] {json.dumps({'slug': ctx.project_dir.name, 'scene_id': sid, 'chunk_id': cid, 'state': 'rendering', 'chunk_index': c_idx, 'chunk_total': len(chunks)})}",
                 flush=True,
@@ -399,12 +401,12 @@ def render_scene_chunks(
                     on_progress_item=queue_item, sync_queue_fn=sync_queue_fn,
                 )
                 if was_cancelled:
-                    clear_cancel_request(ctx, backend="local", task_stem=out_name, include_global=True)
-                    write_engine_status(ctx, {"state": "cancelled", "phase": "cancelled", "raw_phase": "Stopped by user"}, backend="local", task_stem=out_name)
+                    clear_cancel_request(ctx, backend=task_backend, task_stem=out_name, include_global=True)
+                    write_engine_status(ctx, {"state": "cancelled", "phase": "cancelled", "raw_phase": "Stopped by user"}, backend=task_backend, task_stem=out_name)
                     raise RuntimeError(f"Cancelled rendering {out_mp4.name} ({cid})")
                 if not res.success or not res.generated_files:
                     err_list = [e.message for e in (res.errors or [])]
-                    write_engine_status(ctx, {"state": "failed", "phase": "failed", "error": err_list}, backend="local", task_stem=out_name)
+                    write_engine_status(ctx, {"state": "failed", "phase": "failed", "error": err_list}, backend=task_backend, task_stem=out_name)
                     raise RuntimeError(f"Failed rendering {out_mp4.name} ({cid}): {err_list}")
                 Path(res.generated_files[0]).replace(cp["raw"])
 
@@ -420,6 +422,7 @@ def render_scene_chunks(
 
             cstate.setdefault("chunks", {})[cid] = {
                 "hash": ch_hash,
+                "hash_v": 2,
                 "start_offset": float(ch.get("start_offset", 0.0)),
                 "end_offset": float(ch.get("end_offset", 0.0)),
                 "mp4": relativize_project_path(cp["mp4"], base_dir=ctx.project_dir),
@@ -430,7 +433,7 @@ def render_scene_chunks(
             cstate_file.write_text(json.dumps(cstate, indent=2), encoding="utf-8")
             chunk_mp4s.append(cp["mp4"])
             norm_pipe.enqueue(c_idx, cp["mp4"], is_cut=(c_idx in cut_indices))
-            write_engine_status(ctx, {"state": "rendering", "phase": "stitching" if is_last else "starting", "raw_phase": "Stitching chunks..." if is_last else f"{cid.upper()} complete", "status_text": "Stitching chunks..." if is_last else f"{cid.upper()} complete", "pct": 100.0 if is_last else 0.0, "step": None, "total_steps": None, "chunk_id": "", "chunk_index": None, "chunk_total": len(chunks), "reason": ""}, backend="local", task_stem=out_name)
+            write_engine_status(ctx, {"state": "rendering", "phase": "stitching" if is_last else "starting", "raw_phase": "Stitching chunks..." if is_last else f"{cid.upper()} complete", "status_text": "Stitching chunks..." if is_last else f"{cid.upper()} complete", "pct": 100.0 if is_last else 0.0, "step": None, "total_steps": None, "chunk_id": "", "chunk_index": None, "chunk_total": len(chunks), "reason": ""}, backend=task_backend, task_stem=out_name)
             print(
                 f"[CHUNKS_UPDATED] {json.dumps({'slug': ctx.project_dir.name, 'scene_id': sid, 'chunk_id': cid, 'state': 'rendered', 'chunk_index': c_idx, 'chunk_total': len(chunks)})}",
                 flush=True,
@@ -453,13 +456,14 @@ def render_scene_chunks(
 
     # Enforce optional monochrome or CRT selective-color discipline before caching tail
     apply_scene_color_discipline(ctx.ffmpeg, out_mp4, sc.get("filters"), fps=fps)
+    _mark_chunk_state_flag(cstate, cstate_file, in_progress=False, scene_hash=t_hash)
     extract_lossless_tail(ctx.ffmpeg, out_mp4, overlap_frames, ctx.renders_dir / "tails" / f"{out_name}_ov{overlap_frames}_tail.mp4")
 
     elapsed = round(time.time() - t_overall_start, 1)
     done_ts = round(time.time(), 3)
     t_store = copy.deepcopy(t_parent)
     t_store["_chunks_summary"] = [cstate.get("chunks", {}).get(str(c.get("id") or f"c{i:02d}"), {}) for i, c in enumerate(chunks, 1)]
-    used_aids = record_scene_render_state(ctx, state, t_store, out_name, t_hash, elapsed, done_ts)
+    used_aids = record_scene_render_state(ctx, state, t_store, out_name, t_hash, elapsed, done_ts, sc=sc)
     ctx.save_state_hashes(state, updated_keys={out_name}, updated_anchor_ids=used_aids)
     tk_entry = after_scene_render(ctx, sc, None, out_name, out_mp4, t_hash, t_store, elapsed, state, created_at=done_ts)
     return elapsed, done_ts, tk_entry
@@ -594,6 +598,8 @@ def refresh_runtime_inter_scene_task(ctx: Any, sc: dict, t: dict) -> None:
     """Refreshes `t` with fresh upstream tail just before Stage 2 execution when upstream rendered earlier in the same run."""
     if not sc or sc.get("chunks") or not sc.get("continue_from"):
         return
+    from .crt_screen import maybe_refresh_task_dynamic_crt_end
+    maybe_refresh_task_dynamic_crt_end(ctx, sc, t)
     c_meta = t.get("_chain_meta")
     if isinstance(c_meta, dict) and c_meta.get("upstream_tail") and Path(c_meta["upstream_tail"]).is_file():
         return
@@ -704,10 +710,11 @@ def run_chunks_queue_step(
     if (tk_entry or {}).get("take_id"):
         queue_summary[idx - 1]["take_id"] = tk_entry["take_id"]
     sync_queue_fn()
+    chunk_backend = str(t.get("_backend") or t.get("backend") or getattr(ctx, "cli_backend", "") or "local").strip().lower()
     write_engine_status(
         ctx,
         {"state": "completed", "phase": "completed", "raw_phase": "Completed", "pct": 100.0, "elapsed": elapsed, "completed_at": done_ts},
-        backend="local",
+        backend=chunk_backend,
         task_stem=out_name,
     )
     print(
@@ -719,6 +726,7 @@ def run_chunks_queue_step(
 
 def record_scene_render_state(
     ctx: Any, state: dict, t: dict, out_name: str, t_hash: str, elapsed: float, done_ts: float,
+    sc: dict | None = None,
 ) -> set[str]:
     """Persists task hashes, render settings, scene bounds, and used anchor hashes."""
     state.setdefault("tasks", {})[out_name] = t_hash
@@ -731,12 +739,16 @@ def record_scene_render_state(
         "completed_at": done_ts,
     }
     used_aids: set[str] = set()
-    for img_k in ("image_start", "image_end"):
-        img_p = t.get(img_k)
-        if img_p and Path(img_p).exists():
-            aid_k = extract_anchor_id(Path(img_p).name)
+    cand_paths = [Path(t[img_k]) for img_k in ("image_start", "image_end") if t.get(img_k)]
+    if sc is None and hasattr(ctx, "scenes"):
+        sc = next((s for s in (ctx.scenes or []) if str(out_name).upper().startswith(f"{str(s.get('id') or '').upper()}_")), None)
+    if isinstance(sc, dict) and sc.get("chunks"):
+        cand_paths.extend(p for _, p in _collect_chunk_anchor_paths(ctx, sc))
+    for img_p in cand_paths:
+        if img_p and img_p.exists():
+            aid_k = extract_anchor_id(img_p.name)
             if aid_k.startswith("A") and aid_k[1:].rstrip("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ").isdigit():
-                state.setdefault("anchor_file_hashes", {})[aid_k] = _file_sha256(Path(img_p))
+                state.setdefault("anchor_file_hashes", {})[aid_k] = _file_sha256(img_p)
                 used_aids.add(aid_k)
     return used_aids
 

@@ -74,6 +74,9 @@ checkpoints/
 *.tar.gz
 *.rar
 local_config.json
+remote_wgp_worker.env
+remote_wgp_cache/
+.runtime/
 config.local.json
 config.local.bat
 .env

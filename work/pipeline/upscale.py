@@ -239,7 +239,7 @@ def resolve_scene_filters(
         ai_refiners = []
         grain_int = 0.0
 
-    return {
+    out_flt = {
         "ai_refiners": ai_refiners,
         "face_strength": round(face_strength, 3),
         "face_count": face_count,
@@ -254,6 +254,10 @@ def resolve_scene_filters(
             "eq": {k: round(v, 3) for k, v in ff_eq.items()},
         },
     }
+    sc_flt = sc.get("filters") if isinstance(sc.get("filters"), dict) else {}
+    if isinstance(sc_flt.get("metropolis_plasma"), dict):
+        out_flt["metropolis_plasma"] = copy.deepcopy(sc_flt["metropolis_plasma"])
+    return out_flt
 
 
 def stage2_filters_hash_payload(filters_cfg: dict | None, eff_spatial_up: str = "") -> dict:
@@ -276,7 +280,28 @@ def stage2_filters_hash_payload(filters_cfg: dict | None, eff_spatial_up: str = 
         out["film_grain"] = [round(float(filters_cfg["film_grain_intensity"]), 3), round(float(filters_cfg.get("film_grain_saturation", 0.5)), 3)]
     if float(filters_cfg.get("window_color_correction", 0.0)) > 0.001:
         out["window_cc"] = round(float(filters_cfg["window_color_correction"]), 3)
+    from .crt_screen import crt_screen_hash_payload
+
+    crt_pl = crt_screen_hash_payload(filters_cfg)
+    if crt_pl is not None:
+        out["crt_screen"] = crt_pl
+    from .metropolis_vfx import metropolis_plasma_hash_payload
+
+    mp_pl = metropolis_plasma_hash_payload(filters_cfg)
+    if mp_pl is not None:
+        out["metropolis_plasma"] = mp_pl
     return out
+
+
+def resolve_inline_and_chained_refiners(filters_cfg: dict | None, initial_upscale: str = "") -> tuple[str, list[str]]:
+    """Splits scene `ai_refiners` into the inline 1x refiner and any remaining sequential postprocess refiners."""
+    cur_up = str(initial_upscale or "").strip()
+    ai_refs = list((filters_cfg or {}).get("ai_refiners") or [])
+    if not cur_up and ai_refs:
+        cur_up = ai_refs.pop(0)
+    elif cur_up.lower() in _AI_REFINER_SET and ai_refs and ai_refs[0].lower() == cur_up.lower():
+        ai_refs.pop(0)
+    return cur_up, ai_refs
 
 
 def apply_filters_to_video_task(task: dict, filters_cfg: dict | None) -> None:
@@ -289,13 +314,10 @@ def apply_filters_to_video_task(task: dict, filters_cfg: dict | None) -> None:
     if float(filters_cfg.get("window_color_correction", 0.0)) > 0.001:
         task["sliding_window_color_correction_strength"] = float(filters_cfg["window_color_correction"])
 
-    ai_refs = list(filters_cfg.get("ai_refiners") or [])
-    cur_up = str(task.get("spatial_upsampling") or "").strip()
-    if not cur_up and ai_refs:
-        cur_up = ai_refs.pop(0)
+    orig_up = str(task.get("spatial_upsampling") or "").strip()
+    cur_up, ai_refs = resolve_inline_and_chained_refiners(filters_cfg, initial_upscale=orig_up)
+    if cur_up and cur_up != orig_up:
         task["spatial_upsampling"] = cur_up
-    elif cur_up.lower() in _AI_REFINER_SET and ai_refs and ai_refs[0].lower() == cur_up.lower():
-        ai_refs.pop(0)
 
     if cur_up.lower() == "h3facerefine":
         fs, fc = float(filters_cfg.get("face_strength", 0.75)), int(filters_cfg.get("face_count", 1))
@@ -501,7 +523,7 @@ def upscale_scene_clip(
                     kwargs["spatial_postprocessing_parameters"] = {"face_strength": float(face_strength), "face_count": int(face_count)}
                     if anchor_path.is_file():
                         kwargs["postprocessing_reference_images"] = [str(anchor_path)]
-                eng_label = "fal.ai" if step_backend == "fal" else "Wan2GP"
+                eng_label = "Remote GPU" if step_backend == "remote_wgp" else ("fal.ai" if step_backend == "fal" else "Wan2GP")
                 print(f"[Upscale] Running {eng_label} post-processing '{step_method or 'grain'}' on {cur_src.name}...", flush=True)
                 result = session.run_media_postprocessing(str(cur_src), **kwargs)
                 if not getattr(result, "success", True):
@@ -624,7 +646,7 @@ def handle_upscale_api(handler, srv, body: dict | None) -> None:
         handler.send_error_json(err)
         return
     explicit_backend = str(body.get("backend") or "").strip().lower()
-    if explicit_backend in ("local", "fal"):
+    if explicit_backend in ("local", "remote_wgp", "fal"):
         eff_backend = explicit_backend
     else:
         from .media_utils import find_local_config
@@ -659,7 +681,7 @@ def handle_upscale_api(handler, srv, body: dict | None) -> None:
         cmd_args.extend(["--film-grain", str(film_grain)])
     if take_id:
         cmd_args.extend(["--take-id", str(take_id)])
-    if explicit_backend in ("local", "fal"):
+    if explicit_backend in ("local", "remote_wgp", "fal"):
         cmd_args.extend(["--upscale-backend", explicit_backend])
 
     def _run():

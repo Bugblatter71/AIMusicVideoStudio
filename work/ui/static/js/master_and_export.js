@@ -36,10 +36,12 @@ function unloadMasterVideoForStitch(phaseText = "🧵 Stitching Master Video..."
 function updateMasterStitchProgress(payload = {}) {
   if (!state.isStitchingMaster) unloadMasterVideoForStitch();
   const pct = Math.max(0, Math.min(100, Math.round(Number(payload.pct) || 0)));
+  if (payload.trigger) state._masterStitchTrigger = String(payload.trigger).trim();
+  const trigTxt = state._masterStitchTrigger ? ` (${state._masterStitchTrigger})` : "";
   const ph = document.getElementById("masterStitchPhase"), dt = document.getElementById("masterStitchDetail");
   const bar = document.getElementById("masterStitchBar"), pctEl = document.getElementById("masterStitchPct");
   const badge = document.getElementById("masterVideoBadge");
-  if (ph) ph.textContent = `🧵 ${payload.phase || "Stitching Master Video..."}`;
+  if (ph) ph.textContent = `🧵 ${payload.phase || "Stitching Master Video..."}${trigTxt}`;
   if (dt) dt.textContent = payload.detail || "";
   if (bar) bar.style.width = `${pct}%`;
   if (pctEl) pctEl.textContent = `${pct}%`;
@@ -49,6 +51,7 @@ function updateMasterStitchProgress(payload = {}) {
 async function finishMasterStitch(success, errMsg = "") {
   if (state._stitchPollTimer) { clearInterval(state._stitchPollTimer); state._stitchPollTimer = null; }
   state.isStitchingMaster = false;
+  state._masterStitchTrigger = "";
   state._masterReloadNonce = Date.now();
   const ov = document.getElementById("masterStitchOverlay"), player = document.getElementById("masterVideoPlayer");
   if (ov) ov.style.display = "none";
@@ -69,7 +72,12 @@ async function finishMasterStitch(success, errMsg = "") {
 function handleMasterStitchSSE(text) {
   if (!text) return false;
   if (text.includes("[MASTER_STITCH_START]")) {
-    unloadMasterVideoForStitch("🧵 Stitching Master Video...", "Unloading video player & starting stitch worker...");
+    let trig = "";
+    try { const bi = text.indexOf("{"); if (bi !== -1) trig = String(JSON.parse(text.slice(bi)).trigger || "").trim(); } catch (e) {}
+    state._masterStitchTrigger = trig;
+    const ttl = trig ? `🧵 Stitching Master Video (${trig})...` : "🧵 Stitching Master Video...";
+    const det = trig ? `Triggered by completed full scene ${trig} — intermediate chunks never trigger master stitching.` : "Unloading video player & starting stitch worker...";
+    unloadMasterVideoForStitch(ttl, det);
     return true;
   }
   const progIdx = text.indexOf("[MASTER_STITCH_PROGRESS]");

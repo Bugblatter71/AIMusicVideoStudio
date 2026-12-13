@@ -10,35 +10,33 @@ except ImportError:
 
 try:
     from pipeline.context import ProjectContext as _DEF_PC, derive_split_scene_ids, derive_duplicate_scene_id, split_scene_in_project_data, delete_scene_in_project_data, duplicate_scene_in_project_data, duplicate_scene_with_takes, resolve_scene_padding
-    from pipeline.stage2_hashes import compute_project_task_hashes as _DEF_CPTH
+    from pipeline.stage2_hashes import compute_project_task_hashes as _DEF_CPTH, detect_extra_scene_staleness as _DEF_DES
     from pipeline.takes import ensure_baseline_takes_seeded, try_auto_promote_vault_hit
+    from pipeline.take_pins import is_pinned_take_current
     from pipeline.media_utils import attach_queue_time_estimates, resolve_rendered_clip_path as _DEF_RRCP, _file_sha256 as _DEF_SHA
 except ImportError:
     try:
         from work.pipeline.context import ProjectContext as _DEF_PC, derive_split_scene_ids, derive_duplicate_scene_id, split_scene_in_project_data, delete_scene_in_project_data, duplicate_scene_in_project_data, duplicate_scene_with_takes, resolve_scene_padding
-        from work.pipeline.stage2_hashes import compute_project_task_hashes as _DEF_CPTH
+        from work.pipeline.stage2_hashes import compute_project_task_hashes as _DEF_CPTH, detect_extra_scene_staleness as _DEF_DES
         from work.pipeline.takes import ensure_baseline_takes_seeded, try_auto_promote_vault_hit
+        from work.pipeline.take_pins import is_pinned_take_current
         from work.pipeline.media_utils import attach_queue_time_estimates, resolve_rendered_clip_path as _DEF_RRCP, _file_sha256 as _DEF_SHA
     except ImportError:
         from run_overnight_v3 import ProjectContext as _DEF_PC, compute_project_task_hashes as _DEF_CPTH, resolve_rendered_clip_path as _DEF_RRCP, derive_split_scene_ids, derive_duplicate_scene_id, split_scene_in_project_data, delete_scene_in_project_data, duplicate_scene_in_project_data, duplicate_scene_with_takes, resolve_scene_padding
-        ensure_baseline_takes_seeded = try_auto_promote_vault_hit = attach_queue_time_estimates = _DEF_SHA = None
+        ensure_baseline_takes_seeded = try_auto_promote_vault_hit = is_pinned_take_current = attach_queue_time_estimates = _DEF_SHA = _DEF_DES = None
 try:
-    from ui.server_fal import enrich_queue_with_fal_metadata
-    from ui.server_engines import active_rendering_map, dedupe_rendering_queue_items, extract_backend_overrides, read_queue_json_locked, reset_session_blocks_for_items, write_queue_json_locked
-    from ui.server_queue_history import attach_queue_take_metadata, record_done_items
-    from ui.server_security import resolve_project_dir_safe
+    from .server_chain import enforce_continue_from_unit_order
+    from .server_fal import enrich_queue_with_fal_metadata
+    from .server_engines import active_rendering_map, dedupe_rendering_queue_items, extract_backend_overrides, read_queue_json_locked, reset_session_blocks_for_items, write_queue_json_locked
+    from .server_queue_history import attach_queue_take_metadata, record_done_items
+    from .server_security import resolve_project_dir_safe
 except ImportError:
-    try:
-        from work.ui.server_fal import enrich_queue_with_fal_metadata
-        from work.ui.server_engines import active_rendering_map, dedupe_rendering_queue_items, extract_backend_overrides, read_queue_json_locked, reset_session_blocks_for_items, write_queue_json_locked
-        from work.ui.server_queue_history import attach_queue_take_metadata, record_done_items
-        from work.ui.server_security import resolve_project_dir_safe
-    except ImportError:
-        from server_engines import active_rendering_map, dedupe_rendering_queue_items, extract_backend_overrides, read_queue_json_locked, reset_session_blocks_for_items, write_queue_json_locked
-        from server_queue_history import attach_queue_take_metadata, record_done_items
-        from server_security import resolve_project_dir_safe
-        try: from server_fal import enrich_queue_with_fal_metadata
-        except ImportError: enrich_queue_with_fal_metadata = None
+    from server_chain import enforce_continue_from_unit_order
+    from server_engines import active_rendering_map, dedupe_rendering_queue_items, extract_backend_overrides, read_queue_json_locked, reset_session_blocks_for_items, write_queue_json_locked
+    from server_queue_history import attach_queue_take_metadata, record_done_items
+    from server_security import resolve_project_dir_safe
+    try: from server_fal import enrich_queue_with_fal_metadata
+    except ImportError: enrich_queue_with_fal_metadata = None
 
 
 def _srv():
@@ -180,6 +178,9 @@ def collect_project_clips(proj_dir: Path, data: dict) -> dict[str, dict]:
 def compute_fast_project_queue(slug: str, force_recheck: bool = False) -> list[dict]:
     """Instantly evaluates all scenes in the project JSON against disk, anchor mtimes/hashes, and state hashes."""
     srv = _srv()
+    rem_fn = getattr(srv, "_remote_compute_queue_fn", None)
+    if callable(rem_fn) and getattr(srv, "render_daemon_url", ""):
+        return rem_fn(srv, slug, force_recheck=force_recheck)
     lk = getattr(srv, "queue_file_lock", None)
     if lk is not None:
         with lk:
@@ -204,11 +205,11 @@ def _compute_fast_project_queue_impl(slug: str, force_recheck: bool = False) -> 
     renders_dir, anchors_dir, jobs_dir = pdirs["renders"], pdirs["anchors"], pdirs["jobs"]
     jobs_dir.mkdir(parents=True, exist_ok=True)
     queue_file, hashes_file = jobs_dir / "v3_queue.json", next((hf for hf in resolve_state_hashes_paths(proj_dir, config_data=data) if hf.is_file()), jobs_dir / "state_hashes.json")
-    hashes, stored_anchor_hashes, scene_renders, hashes_changed = {}, {}, {}, [False]
+    hashes, stored_anchor_hashes, scene_renders, stored_task_settings, hashes_changed = {}, {}, {}, {}, [False]
     if hashes_file.is_file():
         try:
             h_data = json.loads(hashes_file.read_text(encoding="utf-8"))
-            hashes, stored_anchor_hashes, scene_renders = (h_data.get("tasks") or h_data.get("task_hashes") or {}), h_data.get("anchor_file_hashes", {}), h_data.get("scene_renders", {})
+            hashes, stored_anchor_hashes, scene_renders, stored_task_settings = (h_data.get("tasks") or h_data.get("task_hashes") or {}), h_data.get("anchor_file_hashes", {}), h_data.get("scene_renders", {}), (h_data.get("task_settings") or {})
         except Exception: pass
     manifest_scenes, mf_path = {}, proj_dir / "work" / "takes_manifest.json"
     if mf_path.is_file():
@@ -326,30 +327,23 @@ def _compute_fast_project_queue_impl(slug: str, force_recheck: bool = False) -> 
             if r_info and "render_start" in r_info and "render_end" in r_info:
                 if not ((float(r_info["render_start"]) <= req_s + 0.05) and (allow_pad or float(r_info["render_end"]) >= req_e - 0.05)):
                     return "queued", "TIMELINE CHANGED", True, cur_task_hash, cur_anchor_mtime
+        disk_a_hashes = {k: v["hash"] for k, v in disk_anchors.items()}
+        pin = is_pinned_take_current(manifest_scenes.get(sid), pass_num, curr_hashes or (), cur_sc=sc, disk_anchor_hashes=disk_a_hashes, ctx=ctx) if callable(is_pinned_take_current) else None
         for a_id, a_inf in ((aid, anchor_info), (aid_end, end_info)):
             if a_id and a_inf and mp4_path.stat().st_mtime < a_inf["mtime"]:
                 return "queued", f"ANCHOR {a_id} NEWER ON DISK", True, cur_task_hash, cur_anchor_mtime
             if a_id and a_inf and stored_anchor_hashes.get(a_id) and a_inf["hash"] != stored_anchor_hashes.get(a_id):
                 act_tk = _active_take(sid, pass_num)
-                already_cur = bool(act_tk and ((act_tk.get("anchor_sha256") == a_inf["hash"]) or (not act_tk.get("anchor_sha256") and float(act_tk.get("created_at") or 0) >= a_inf["mtime"])))
+                already_cur = bool(pin or (act_tk and (((a_id == aid) and act_tk.get("anchor_sha256") == a_inf["hash"]) or (not (a_id == aid and act_tk.get("anchor_sha256")) and float(act_tk.get("created_at") or 0) >= a_inf["mtime"]))))
                 if not already_cur: return "queued", f"ANCHOR {a_id} EDITED", True, cur_task_hash, cur_anchor_mtime
 
-        # Check character reference images if model supports reference images
-        if ctx and sc:
-            try:
-                vrid, vrspec = ctx.resolve_video_renderer(sc, pass_num=pass_num)
-                if vrspec.get("supports_image_refs") or any(k in vrspec.get("model_type", "").lower() for k in ("ref2va", "fasth3", "msr")):
-                    from pipeline.prompts import compile_modular_scene_prompt
-                    from pipeline.ltx_refs import collect_scene_active_ref_paths
-                    raw_p = compile_modular_scene_prompt(sc, pass_num=pass_num)
-                    for r_path in collect_scene_active_ref_paths(ctx, sc, vrspec, raw_p, pass_num=pass_num):
-                        if r_path.exists() and mp4_path.stat().st_mtime < r_path.stat().st_mtime:
-                            return "queued", f"REF {r_path.name} NEWER ON DISK", True, cur_task_hash, cur_anchor_mtime
-            except Exception:
-                pass
+        try:
+            extra_why = _DEF_DES(ctx, sc, out_name, mp4_path, pass_num=pass_num, stored_anchor_hashes=stored_anchor_hashes, active_take=(_active_take(sid, pass_num) if sc.get("chunks") else None), check_chunks=False, check_settings=False) if (ctx and sc and _DEF_DES) else None
+            if extra_why: return "queued", extra_why, True, cur_task_hash, cur_anchor_mtime
+        except Exception: pass
 
         # Check if prompt, seed, stem, renderer, or settings have been edited
-        if curr_hashes:
+        if curr_hashes and not pin:
             prev_h = hashes.get(out_name)
             if prev_h is not None:
                 if prev_h not in curr_hashes:
@@ -371,12 +365,17 @@ def _compute_fast_project_queue_impl(slug: str, force_recheck: bool = False) -> 
             else:
                 hashes[out_name] = cur_task_hash
                 hashes_changed[0] = True
-        elif cur_task_hash and out_name not in hashes:
+        elif cur_task_hash and out_name not in hashes and not pin:
             hashes[out_name] = cur_task_hash
             hashes_changed[0] = True
 
-        # File exists and is up-to-date with anchor and settings
-        return "completed", "UP-TO-DATE", False, cur_task_hash, cur_anchor_mtime
+        if ctx and sc and _DEF_DES and not pin:
+            try:
+                extra_post = _DEF_DES(ctx, sc, out_name, mp4_path, pass_num=pass_num, stored_anchor_hashes=stored_anchor_hashes, stored_task_settings=stored_task_settings, check_anchors_and_refs=False, backend=b_overrides.get(out_name, ""))
+                if extra_post: return "queued", extra_post, True, cur_task_hash, cur_anchor_mtime
+            except Exception: pass
+
+        return "completed", ("UP-TO-DATE (RESTORED TAKE)" if pin else "UP-TO-DATE"), False, cur_task_hash, cur_anchor_mtime
 
     # 1. Preserve existing user-ordered items; if resolution changed, replace in-place cleanly (never leave stale resolution entries)
     for item in existing_items:
@@ -410,7 +409,7 @@ def _compute_fast_project_queue_impl(slug: str, force_recheck: bool = False) -> 
         sc = scene_by_id.get(sid)
         if sc:
             item["duration"] = round(float(sc.get("end", 0)) - float(sc.get("start", 0)), 2)
-        item.update({"scene_id": sid, "target_arg": spec["target_arg"], "pass": pass_num, "resolution": spec["resolution"]})
+        item.update({"scene_id": sid, "target_arg": spec["target_arg"], "pass": pass_num, "resolution": spec["resolution"], "anchor_id": extract_anchor_id(sc.get("anchor", "")) if (sc and sc.get("anchor")) else "", "anchor_end_id": extract_anchor_id(sc.get("anchor_end", "")) if (sc and pass_num != 2 and sc.get("anchor_end")) else ""})
 
         status, reason, needs_render, t_hash, a_mtime = _evaluate_pass(out_name, sid, pass_num, current_item=item)
         if item.get("status") == "completed" and status != "completed": done_snaps.append(dict(item))
@@ -457,7 +456,7 @@ def _compute_fast_project_queue_impl(slug: str, force_recheck: bool = False) -> 
             "duration": dur_val, "completed_at": completed_at, "elapsed": elapsed_val,
             "status": status, "reason": reason, "needs_render": needs_render,
             "task_hash": t_hash, "anchor_mtime": a_mtime,
-            "model_type": "minimax_h3_fl2va_pruned_pdd", "resolution": res_str,
+            "model_type": "minimax_h3_fl2va_pruned_pdd", "resolution": res_str, "anchor_id": extract_anchor_id(sc.get("anchor", "")) if (sc and sc.get("anchor")) else "", "anchor_end_id": extract_anchor_id(sc.get("anchor_end", "")) if (sc and pass_num != 2 and sc.get("anchor_end")) else "",
         })
 
     dedupe_rendering_queue_items(queue, active_eng_map=active_eng_map, live_eng=live_eng)
@@ -470,8 +469,9 @@ def _compute_fast_project_queue_impl(slug: str, force_recheck: bool = False) -> 
             if not eng_fn or eng_fn in (itm.get("filename"), itm.get("output_filename")):
                 for k in ("pct", "phase", "raw_phase", "status_text", "step", "total_steps", "window_index", "window_count", "window_pct", "started_at"):
                     if k in eng_src and eng_src[k] is not None: itm[k] = eng_src[k]
+                if eng_src.get("backend"): itm["active_backend"] = eng_src["backend"]
         elif itm.get("status") != "rendering":
-            for k in ("pct", "phase", "raw_phase", "status_text", "step", "total_steps", "window_index", "window_count", "window_pct", "started_at", "estimated_remaining_seconds", "estimated_remaining_str"):
+            for k in ("pct", "phase", "raw_phase", "status_text", "step", "total_steps", "window_index", "window_count", "window_pct", "started_at", "active_backend", "estimated_remaining_seconds", "estimated_remaining_str"):
                 itm.pop(k, None)
 
     if enrich_queue_with_fal_metadata:
@@ -491,9 +491,9 @@ def _compute_fast_project_queue_impl(slug: str, force_recheck: bool = False) -> 
         except Exception: pass
 
     try:
-        try: from server_chain import annotate_chain_queue_items
-        except ImportError: from work.ui.server_chain import annotate_chain_queue_items
-        annotate_chain_queue_items(queue, scene_by_id, ctx=ctx)
+        try: from .server_chain import annotate_chain_queue_items
+        except ImportError: from server_chain import annotate_chain_queue_items
+        annotate_chain_queue_items(queue, scene_by_id, ctx=ctx, stored_anchor_hashes=stored_anchor_hashes)
     except Exception: pass
     try:
         attach_queue_take_metadata(proj_dir, queue)
@@ -557,7 +557,7 @@ def _group_queue_units(items: list[dict], srv=None) -> list[list[dict]]:
     first_q = next((i for i, u in enumerate(units) if i != ren_idx and any(x.get("status") == "queued" for x in u)), None)
     if ren_idx is not None and first_q is not None and ren_idx > first_q:
         units.insert(first_q, units.pop(ren_idx))
-    return units
+    return enforce_continue_from_unit_order(units)
 
 
 def normalize_queue_units(items: list[dict], srv=None) -> list[dict]:

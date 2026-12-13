@@ -1,9 +1,10 @@
 // ============================================================================
 // Multi-Engine Queue Controls, Concurrency Spinners & Parallel Active Lanes
 // ============================================================================
-window.ENGINES = ["local", "fal", "minimax"];
+window.ENGINES = ["local", "remote_wgp", "fal", "minimax"];
 window.ENGINE_META = {
   local: { label: "🖥️ Local GPU", short: "Local", bg: "rgba(100,116,139,0.18)", color: "#cbd5e1", max: 1 },
+  remote_wgp: { label: "🌐 Remote GPU", short: "Remote", bg: "rgba(34,197,94,0.16)", color: "#86efac", max: 1 },
   fal: { label: "☁️ fal.ai", short: "fal.ai", bg: "rgba(56,189,248,0.16)", color: "#7dd3fc", max: 40 },
   minimax: { label: "🎥 MiniMax", short: "MiniMax", bg: "rgba(168,85,247,0.18)", color: "#d8b4fe", max: 30 },
 };
@@ -12,6 +13,7 @@ function normQueueEngine(raw) {
   const b = String(raw || "").trim().toLowerCase();
   if (b === "fal" || b === "fal.ai" || b === "cloud") return "fal";
   if (b === "minimax" || b === "minimax_api" || b === "hailuo") return "minimax";
+  if (b === "remote_wgp" || b === "remote" || b === "remote_gpu") return "remote_wgp";
   return "local";
 }
 
@@ -21,13 +23,13 @@ function clampEngineParallel(b, rawVal) {
 }
 
 function getEnabledEnginesMap() {
-  if (!state.enabledEngines) state.enabledEngines = { local: true, fal: false, minimax: false };
-  return { local: state.enabledEngines.local !== false, fal: Boolean(state.enabledEngines.fal), minimax: Boolean(state.enabledEngines.minimax) };
+  if (!state.enabledEngines) state.enabledEngines = { local: true, remote_wgp: false, fal: false, minimax: false };
+  return { local: state.enabledEngines.local !== false, remote_wgp: Boolean(state.enabledEngines.remote_wgp), fal: Boolean(state.enabledEngines.fal), minimax: Boolean(state.enabledEngines.minimax) };
 }
 
 function getMaxParallelMap() {
-  if (!state.maxParallel) state.maxParallel = { local: 1, fal: 1, minimax: 1 };
-  return { local: 1, fal: clampEngineParallel("fal", state.maxParallel.fal), minimax: clampEngineParallel("minimax", state.maxParallel.minimax) };
+  if (!state.maxParallel) state.maxParallel = { local: 1, remote_wgp: 1, fal: 1, minimax: 1 };
+  return { local: 1, remote_wgp: 1, fal: clampEngineParallel("fal", state.maxParallel.fal), minimax: clampEngineParallel("minimax", state.maxParallel.minimax) };
 }
 window.getEnabledEnginesMap = getEnabledEnginesMap;
 window.getMaxParallelMap = getMaxParallelMap;
@@ -46,7 +48,7 @@ window.hasAnyOtherEngineRunning = hasAnyOtherEngineRunning;
 window.activeEngineCount = () => Math.max(_ensureActiveJobs().size, window.ENGINES.filter((b) => state.engineLive?.[b]?.running).length);
 
 function _clearTransientRenderMeta(t) {
-  ["estimated_remaining_seconds", "estimated_remaining_str", "pct", "step", "window_pct"].forEach((k) => delete t[k]);
+  ["estimated_remaining_seconds", "estimated_remaining_str", "pct", "step", "window_pct", "active_backend"].forEach((k) => delete t[k]);
 }
 
 function reconcileQueueStatuses(queue, st, engStatus, isRunning) {
@@ -58,12 +60,8 @@ function reconcileQueueStatuses(queue, st, engStatus, isRunning) {
   const actStatuses = [];
   if (st?.engines) {
     Object.values(st.engines).forEach((ei) => {
-      const list = (Array.isArray(ei?.active_tasks) && ei.active_tasks.length) ? ei.active_tasks : (ei?.running && (ei.filename || ei.engine_status?.filename) ? [ei] : []);
-      list.forEach((tk) => {
-        const isLive = tk.engine_status?.state === "rendering" || tk.engine_status?.state === "cancelling";
-        const es = isLive ? tk.engine_status : { filename: tk.filename || tk.engine_status?.filename };
-        if (es.filename) actStatuses.push(es);
-      });
+      const list = (Array.isArray(ei?.active_tasks) && ei.active_tasks.length) ? ei.active_tasks : (ei?.running && (ei.filename || ei.engine_status?.filename) ? [ei] : ((!ei?.running && ei?.remote_health?.online && ei?.remote_health?.busy && ei?.remote_health?.active_job) ? [{ engine_status: { ...ei.remote_health.active_job, state: ei.remote_health.active_job.cancelling ? "cancelling" : "rendering", backend: "remote_wgp" } }] : []));
+      list.forEach((tk) => { const es = (tk.engine_status?.state === "rendering" || tk.engine_status?.state === "cancelling") ? tk.engine_status : { filename: tk.filename || tk.engine_status?.filename }; if (es.filename) actStatuses.push(es); });
     });
   }
   if (actStatuses.length === 0 && engStatus && engStatus.state === "rendering" && engStatus.filename) actStatuses.push(engStatus);
@@ -74,8 +72,8 @@ function reconcileQueueStatuses(queue, st, engStatus, isRunning) {
     if (stem) actSet.add(stem);
     queue.forEach((t) => {
       if (fn && (t.filename === fn || t.output_filename === fn || t.output_filename === stem)) {
-        t.status = "rendering";
-        ["pct", "step", "phase", "raw_phase", "total_steps", "window_index", "window_count", "window_pct", "reason", "active_chunk"].forEach((k) => { if (es[k] !== undefined) t[k] = es[k]; });
+        t.status = "rendering"; if (es.backend) t.active_backend = normQueueEngine(es.backend);
+        ["pct", "step", "phase", "raw_phase", "total_steps", "window_index", "window_count", "window_pct", "reason", "active_chunk"].forEach((k) => { if (es[k] !== undefined) t[k] = es[k]; else if (k === "active_chunk" && !Number(t.chunk_count)) delete t.active_chunk; });
       }
     });
   });
@@ -95,16 +93,18 @@ function reconcileQueueStatuses(queue, st, engStatus, isRunning) {
       t.step = (sse.step != null || t.step != null) ? Math.max(Number(t.step) || 0, Number(sse.step) || 0) : (sse.step === null ? null : t.step);
       ["phase", "raw_phase", "total_steps", "window_index", "window_count", "window_pct", "reason", "active_chunk"].forEach((k) => { if (sse[k] !== undefined) t[k] = sse[k]; });
     }
-    if (!isRunning && t.status === "rendering") { t.status = t.needs_render === false ? "skipped" : "queued"; _clearTransientRenderMeta(t); }
+    if (!isRunning && !inAct && t.status === "rendering") { t.status = t.needs_render === false ? "skipped" : "queued"; _clearTransientRenderMeta(t); }
   });
 }
 window.reconcileQueueStatuses = reconcileQueueStatuses;
 
 window.reconcileSseActiveTask = function (match, evBackend) {
-  if (!match || normQueueEngine(evBackend) !== "local") return;
+  const evB = normQueueEngine(evBackend);
+  if (!match || (evB !== "local" && evB !== "remote_wgp")) return;
+  match.active_backend = evB;
   const activeSid = String(match.scene_id || "").trim().toUpperCase();
   (state.renderQueue || []).forEach((t) => {
-    if (t === match || t.status !== "rendering" || normQueueEngine(t.backend_override || t.backend) !== "local") return;
+    if (t === match || t.status !== "rendering" || normQueueEngine(t.active_backend || t.backend_override || t.backend) !== evB) return;
     if (t.filename) state.sseTaskStatuses?.delete(t.filename);
     if (t.output_filename) state.sseTaskStatuses?.delete(t.output_filename);
     const sameSceneP1 = activeSid && match.pass === 2 && t.pass === 1 && String(t.scene_id || "").trim().toUpperCase() === activeSid;
@@ -123,7 +123,7 @@ window.syncRenderStatusWithQueue = function (json) {
 };
 
 function resetMultiEngineUI() {
-  state.engineLive = { local: null, fal: null, minimax: null };
+  state.engineLive = { local: null, remote_wgp: null, fal: null, minimax: null };
   _ensureActiveJobs().clear();
   const lanes = document.getElementById("multiEngineActiveLanes");
   if (lanes) { lanes.innerHTML = ""; lanes.style.display = "none"; }
@@ -131,13 +131,13 @@ function resetMultiEngineUI() {
 window.resetMultiEngineUI = resetMultiEngineUI;
 
 function updateEngineToggleCounts(queue = state.renderQueue || []) {
-  const counts = { local: 0, fal: 0, minimax: 0 };
+  const counts = { local: 0, remote_wgp: 0, fal: 0, minimax: 0 };
   (queue || []).forEach((t) => {
     if (t.status === "queued" || t.status === "rendering" || t.status === "failed") {
       counts[normQueueEngine(t.backend_override || t.backend)] += 1;
     }
   });
-  const mapIds = { local: "engCntLocal", fal: "engCntFal", minimax: "engCntMinimax" };
+  const mapIds = { local: "engCntLocal", remote_wgp: "engCntRemoteWgp", fal: "engCntFal", minimax: "engCntMinimax" };
   Object.entries(mapIds).forEach(([eng, id]) => {
     const el = document.getElementById(id);
     if (el) el.textContent = counts[eng] > 0 ? `(${counts[eng]})` : "";
@@ -149,7 +149,7 @@ function renderQueueEngineCell(t) {
   const targetId = String(t.filename || t.id || t.output_filename || "").replace(/"/g, "&quot;");
   const defB = normQueueEngine(t.resolved_default_backend || t.backend || "local");
   const curOvr = t.backend_override ? normQueueEngine(t.backend_override) : "";
-  const effB = curOvr || normQueueEngine(t.backend || defB);
+  const effB = (t.status === "rendering" && t.active_backend) ? normQueueEngine(t.active_backend) : (curOvr || normQueueEngine(t.backend || defB));
   const meta = window.ENGINE_META[effB] || window.ENGINE_META.local;
   const defMeta = window.ENGINE_META[defB] || window.ENGINE_META.local;
 
@@ -164,6 +164,7 @@ function renderQueueEngineCell(t) {
     <select class="${cls}" data-id="${targetId}" title="${curOvr ? "Per-pass queue override active (independent of scene setting)" : `Inheriting ${defMeta.short} from scene/project`}">
       <option value="" ${!curOvr ? "selected" : ""}>Auto (${defMeta.short})</option>
       <option value="local" ${curOvr === "local" ? "selected" : ""}>🖥️ Local GPU</option>
+      <option value="remote_wgp" ${curOvr === "remote_wgp" ? "selected" : ""}>🌐 Remote GPU</option>
       <option value="fal" ${curOvr === "fal" ? "selected" : ""}>☁️ fal.ai</option>${isAnc ? "" : `<option value="minimax" ${curOvr === "minimax" ? "selected" : ""}>🎥 MiniMax</option>`}
     </select>
   </td>`;
@@ -172,14 +173,16 @@ window.renderQueueEngineCell = renderQueueEngineCell;
 
 function _findTaskBackendForPayload(payload) {
   if (payload?.backend) return normQueueEngine(payload.backend);
-  const fn = payload?.filename || "";
-  const stem = fn.replace(/\.(mp4|jpg|png|webp)$/i, "");
+  const fn = payload?.filename || "", stem = fn.replace(/\.(mp4|jpg|png|webp)$/i, "");
+  const live = fn ? Array.from(_ensureActiveJobs().values()).find((j) => j.filename === fn || j.stem === stem) : null;
+  if (live?.backend) return normQueueEngine(live.backend);
   const m = (state.renderQueue || []).find((t) => fn && (t.filename === fn || t.output_filename === fn || t.output_filename === stem));
-  return m ? normQueueEngine(m.backend_override || m.backend) : "local";
+  return m ? normQueueEngine(m.active_backend || m.backend_override || m.backend) : "local";
 }
+window._resolveSseBackend = _findTaskBackendForPayload;
 
 function handleMultiEngineSSEEvent(tag, payload) {
-  if (!state.engineLive) state.engineLive = { local: null, fal: null, minimax: null };
+  if (!state.engineLive) state.engineLive = { local: null, remote_wgp: null, fal: null, minimax: null };
   const jobs = _ensureActiveJobs();
   const b = _findTaskBackendForPayload(payload);
   const fn = payload?.filename || "";
@@ -190,7 +193,7 @@ function handleMultiEngineSSEEvent(tag, payload) {
       key: jk, backend: b, stem, running: true, draining: !getEnabledEnginesMap()[b],
       filename: fn, started_at: payload.started_at || Date.now() / 1000,
       phase: "starting", raw_phase: `Starting on ${window.ENGINE_META[b].short}...`,
-      pct: b === "local" ? 0 : null, window_pct: b === "local" ? 0 : null, reason: payload.reason || "", active_chunk: payload.active_chunk || null,
+      pct: (b === "local" || b === "remote_wgp") ? 0 : null, window_pct: (b === "local" || b === "remote_wgp") ? 0 : null, reason: payload.reason || "", active_chunk: payload.active_chunk || null,
       step: null, total_steps: null, window_index: payload.window_index, window_count: payload.window_count,
     };
     jobs.set(jk, entry);
@@ -219,6 +222,7 @@ function handleMultiEngineSSEEvent(tag, payload) {
     else if (b) Array.from(jobs.entries()).forEach(([k, v]) => { if (v?.backend === b) jobs.delete(k); });
     const rem = Array.from(jobs.values()).find((j) => j.backend === b);
     state.engineLive[b] = rem || null;
+    if (b === "remote_wgp" && tag === "[QUEUE_FAIL]") window.onRemoteWgpStatusProbe?.();
   }
   renderMultiEngineActiveLanes();
 }
@@ -235,11 +239,11 @@ function promoteActiveRenderTaskFromState(excludeFn = "") {
   const q = state.renderQueue || [];
   const nextSlot = Array.from(_ensureActiveJobs().values()).find((j) => j.running && (!exStem || j.stem !== exStem));
   if (nextSlot) {
-    const qm = q.find((t) => (nextSlot.filename && t.filename === nextSlot.filename) || (nextSlot.stem && t.output_filename === nextSlot.stem) || t.status === "rendering");
+    const qm = (nextSlot.filename || nextSlot.stem) ? q.find((t) => (nextSlot.filename && t.filename === nextSlot.filename) || (nextSlot.stem && t.output_filename === nextSlot.stem)) : q.find((t) => t.status === "rendering");
     state.isEngineRunning = true;
     state.activeRenderTask = {
       idx: qm?.idx || 1, total: qm?.total || q.length, filename: nextSlot.filename || qm?.filename || "",
-      backend: nextSlot.backend || qm?.backend || "local", reason: qm?.reason || "QUEUED",
+      backend: nextSlot.backend || qm?.backend || "local", reason: nextSlot.reason || qm?.reason || "QUEUED", active_chunk: nextSlot.active_chunk || qm?.active_chunk || null,
       model: qm?.model_type, frames: qm?.video_length, resolution: qm?.resolution,
       pct: nextSlot.pct ?? null, window_pct: nextSlot.window_pct ?? null,
       phase: nextSlot.phase, raw_phase: nextSlot.raw_phase,
@@ -295,14 +299,14 @@ function syncMultiEngineStatusUI(json) {
     });
   }
   if (json.max_parallel) {
-    state.maxParallel = { local: 1, fal: clampEngineParallel("fal", json.max_parallel.fal), minimax: clampEngineParallel("minimax", json.max_parallel.minimax) };
+    state.maxParallel = { local: 1, remote_wgp: 1, fal: clampEngineParallel("fal", json.max_parallel.fal), minimax: clampEngineParallel("minimax", json.max_parallel.minimax) };
     document.querySelectorAll(".engine-parallel-spinner").forEach((inp) => {
       const eng = inp.dataset.engine;
       if (eng && eng in state.maxParallel && document.activeElement !== inp) inp.value = String(state.maxParallel[eng]);
     });
   }
   if (json.engines) {
-    if (!state.engineLive) state.engineLive = { local: null, fal: null, minimax: null };
+    if (!state.engineLive) state.engineLive = { local: null, remote_wgp: null, fal: null, minimax: null };
     const jobs = _ensureActiveJobs();
     const seenKeys = new Set();
     window.ENGINES.forEach((b) => {
@@ -320,7 +324,7 @@ function syncMultiEngineStatusUI(json) {
         const jk = _jobKey(b, fn || `slot${idx}`);
         seenKeys.add(jk);
         const fSt = tk.engine_status || {};
-        const cur = jobs.get(jk) || {};
+        const prevCur = jobs.get(jk) || {}, slotSt = tk.started_at || fSt.started_at, cur = (prevCur.started_at && slotSt && Math.abs(Number(prevCur.started_at) - Number(slotSt)) > 2) ? {} : prevCur;
         const entry = {
           ...cur, key: jk, backend: b, stem, running: true, draining: Boolean(tk.draining ?? info.draining),
           filename: fn || cur.filename || "",
@@ -339,6 +343,7 @@ function syncMultiEngineStatusUI(json) {
         if (idx === 0) state.engineLive[b] = entry;
       });
     });
+    window.syncRemoteWgpFromStatus?.(json, jobs, seenKeys);
     for (const k of Array.from(jobs.keys())) {
       if (!seenKeys.has(k)) jobs.delete(k);
     }
@@ -464,7 +469,7 @@ function initMultiEngineControls() {
       const prevVal = map[b];
       map[b] = Boolean(chk.checked);
       state.enabledEngines = map;
-      const msg = state.isEngineRunning ? (map[b] ? `▶ Engaged ${window.ENGINE_META[b].short} lane` : `⏸ Pausing ${window.ENGINE_META[b].short} after current pass`) : "";
+      const msg = state.isEngineRunning ? (map[b] ? `▶ Engaged ${window.ENGINE_META[b].short} lane` : `⏸ Pausing ${window.ENGINE_META[b].short} after current pass`) : ((map[b] && (state.renderQueue || []).some((t) => t.status === "queued" && t.needs_render)) ? `${window.ENGINE_META[b].short} enabled — click ▶ Run to resume queued items` : "");
       _postEngineSettings({ enabled_engines: map }, msg, () => {
         map[b] = prevVal;
         state.enabledEngines = { ...map };
@@ -536,7 +541,7 @@ function initMultiEngineControls() {
 
 (function () {
   const SORT_LABELS = { scene: "🎬 Scene Order", engine: "⚙️ Engine", model: "🧩 Model", length: "⏱ Length" };
-  const ENGINE_RANK = { local: 0, fal: 1, minimax: 2 };
+  const ENGINE_RANK = { local: 0, remote_wgp: 1, fal: 2, minimax: 3 };
   const _passNumOf = (t) => t?.pass || (/Pass1/i.test(t?.output_filename || t?.filename || "") ? 1 : (/Pass2/i.test(t?.output_filename || t?.filename || "") ? 2 : null));
 
   function _groupUnitsForSort(queue) {
@@ -753,9 +758,9 @@ window.handleCompletedAssetSSE = function (tag, rawText) {
         delete hit._fromSse;
         return;
       }
-      if (hit._fromSse && !rec._fromSse) {
-        delete hit._fromSse;
-        ["history_id", "take_id", "take_number", "completed_at", "reason", "elapsed", "duration"].forEach((k) => {
+      if ((hit._fromSse && !rec._fromSse) || (rec.take_id && hit.take_id === rec.take_id && Number(rec.completed_at || 0) > Number(hit.completed_at || 0) + 1)) {
+        if (!rec._fromSse) delete hit._fromSse;
+        ["history_id", "take_id", "take_number", "completed_at", "reason", "elapsed", "duration", "backend", "chunks_progress", "chunk_count"].forEach((k) => {
           if (rec[k] !== undefined && rec[k] !== null && rec[k] !== "") hit[k] = rec[k];
         });
       }

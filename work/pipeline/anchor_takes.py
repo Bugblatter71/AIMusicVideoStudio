@@ -10,6 +10,7 @@ Supports:
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -115,11 +116,11 @@ def load_anchor_takes_manifest(anchors_dir: Path) -> dict:
 
 
 def save_anchor_takes_manifest(anchors_dir: Path, data: dict) -> None:
+    from .media_utils import atomic_write_json, locked_file_op
     anchors_dir.mkdir(parents=True, exist_ok=True)
     mp = _manifest_path(anchors_dir)
-    tmp = mp.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    tmp.replace(mp)
+    with locked_file_op(mp.with_suffix(".lock")):
+        atomic_write_json(mp, data)
 
 
 def _backup_and_save_project_json(proj_dir: Path, cfg_file: Path, data: dict) -> None:
@@ -175,7 +176,14 @@ def archive_anchor_take_file(
     """Copies src_file into work/anchors/takes/<AID>/ and records it in anchor_takes.json."""
     if not src_file.is_file() or src_file.stat().st_size == 0:
         return None
+    from .media_utils import locked_file_op
     aid_up = (aid or extract_anchor_id(src_file.name) or "A01").upper()
+    anchors_dir.mkdir(parents=True, exist_ok=True)
+    with locked_file_op(_manifest_path(anchors_dir).with_suffix(".archive.lock")):
+        return _archive_anchor_take_file_locked(anchors_dir, proj_dir, aid_up, src_file, sp, seed=seed, model_type=model_type, resolution=resolution, make_active=make_active, image_refs=image_refs)
+
+
+def _archive_anchor_take_file_locked(anchors_dir: Path, proj_dir: Path, aid_up: str, src_file: Path, sp: dict, *, seed: int | None = None, model_type: str = "", resolution: str = "", make_active: bool = True, image_refs: list[str] | None = None) -> dict | None:
     manifest = load_anchor_takes_manifest(anchors_dir)
     slot = manifest["anchors"].setdefault(aid_up, {"active_take_id": "", "takes": []})
     takes: list[dict] = slot.setdefault("takes", [])
@@ -232,7 +240,7 @@ def archive_anchor_take_file(
         **({"image_refs": list(image_refs)} if image_refs else {}),
     }
     takes.append(take_entry)
-    if make_active or not slot.get("active_take_id"):
+    if make_active:
         slot["active_take_id"] = take_id
     save_anchor_takes_manifest(anchors_dir, manifest)
     return take_entry
@@ -249,6 +257,7 @@ def collect_project_anchor_takes(proj_dir: Path, anchors_dir: Path, config_data:
         if aid:
             by_aid[aid] = sp
 
+    disk_by_aid: dict[str, Path] = {}
     if anchors_dir.is_dir():
         for img in sorted(anchors_dir.iterdir()):
             if not img.is_file() or img.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
@@ -256,6 +265,7 @@ def collect_project_anchor_takes(proj_dir: Path, anchors_dir: Path, config_data:
             aid = extract_anchor_id(img.name).upper()
             if not aid:
                 continue
+            disk_by_aid[aid] = img
             slot = manifest["anchors"].get(aid)
             if not slot or not slot.get("takes"):
                 sp = by_aid.get(aid) or {"filename": img.name, "seed": 1001, "prompt": ""}
@@ -264,14 +274,19 @@ def collect_project_anchor_takes(proj_dir: Path, anchors_dir: Path, config_data:
     manifest = load_anchor_takes_manifest(anchors_dir)
     cleaned: dict[str, dict] = {}
     for aid, slot in manifest.get("anchors", {}).items():
+        aid_u = aid.upper()
         valid_takes = [
             t for t in slot.get("takes", [])
             if t.get("rel_path") and (proj_dir / t["rel_path"]).is_file()
         ]
-        act_id = slot.get("active_take_id") or (valid_takes[-1]["take_id"] if valid_takes else "")
-        if valid_takes and not any(t.get("take_id") == act_id for t in valid_takes):
-            act_id = valid_takes[-1]["take_id"]
-        cleaned[aid.upper()] = {"active_take_id": act_id, "takes": valid_takes}
+        valid_ids = {t.get("take_id") for t in valid_takes}
+        act_id = slot.get("active_take_id") or ""
+        if act_id not in valid_ids:
+            act_id = ""
+        if not act_id and aid_u in disk_by_aid and valid_takes:
+            d_sha = _file_sha256(disk_by_aid[aid_u])
+            act_id = next((t["take_id"] for t in valid_takes if t.get("file_sha") == d_sha), "")
+        cleaned[aid_u] = {"active_take_id": act_id, "takes": valid_takes}
     return cleaned
 
 
@@ -468,6 +483,7 @@ def handle_anchor_takes_http(
         dest_file = anchors_dir / Path(target_fn).name
         anchors_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_file, dest_file)
+        os.utime(dest_file, None)
         slot["active_take_id"] = take_id
         save_anchor_takes_manifest(anchors_dir, manifest)
         if sp is not None:
@@ -482,12 +498,7 @@ def handle_anchor_takes_http(
             pass
         if hasattr(srv, "broadcast_log"):
             srv.broadcast_log("[ANCHORS_UPDATED]")
-        handler.send_json({
-            "success": True,
-            "aid": aid,
-            "active_take_id": take_id,
-            "anchor_takes": collect_project_anchor_takes(proj_dir, anchors_dir, config_data),
-        })
+        handler.send_json({"success": True, "aid": aid, "active_take_id": take_id, "anchor_takes": collect_project_anchor_takes(proj_dir, anchors_dir, config_data)})
         return True
 
     if action == "take-delete":
@@ -506,6 +517,9 @@ def handle_anchor_takes_http(
         if not targets:
             handler.send_error_json(f"Take '{req_ids[0]}' not found", status=HTTPStatus.NOT_FOUND)
             return True
+        from .characters import preserve_char_refs_for_deleted_takes
+        if isinstance(config_data, dict) and config_file and preserve_char_refs_for_deleted_takes(proj_dir, config_data, targets):
+            _backup_and_save_project_json(proj_dir, config_file, config_data)
         for target in targets:
             t_path = (proj_dir / target.get("rel_path", "")).resolve()
             if t_path.is_file() and anchors_dir.resolve() in t_path.parents:
@@ -519,12 +533,7 @@ def handle_anchor_takes_http(
                 if nf.is_file() and sp and sp.get("filename"):
                     shutil.copy2(nf, anchors_dir / Path(sp["filename"]).name)
         save_anchor_takes_manifest(anchors_dir, manifest)
-        handler.send_json({
-            "success": True,
-            "aid": aid,
-            "deleted_count": len(targets),
-            "anchor_takes": collect_project_anchor_takes(proj_dir, anchors_dir, config_data),
-        })
+        handler.send_json({"success": True, "aid": aid, "deleted_count": len(targets), "anchor_takes": collect_project_anchor_takes(proj_dir, anchors_dir, config_data)})
         return True
 
     if action == "take-to-anchor":
@@ -587,26 +596,23 @@ def handle_anchor_takes_http(
         gen_takes: list[dict] = look.setdefault("generated_takes", [])
         take_obj = next((t for t in gen_takes if t.get("take_id") == take_id or t.get("rel_path") == rel_path), None)
 
-        if sub_act == "use_only":
-            if rel_path:
-                look["image_refs"] = [rel_path]
+        if sub_act == "use_only" and rel_path:
+            look["image_refs"] = [rel_path]
         elif sub_act == "toggle_use":
             if rel_path in img_refs:
                 img_refs.remove(rel_path)
             elif rel_path:
                 img_refs.append(rel_path)
-        elif sub_act == "set_avatar":
-            if rel_path:
-                ent["avatar"] = rel_path
+        elif sub_act == "set_avatar" and rel_path:
+            ent["avatar"] = rel_path
         elif sub_act == "delete":
             if rel_path in img_refs:
                 img_refs.remove(rel_path)
             look["generated_takes"] = [t for t in gen_takes if t.get("take_id") != take_id and t.get("rel_path") != rel_path]
-            if rel_path:
-                cand = (proj_dir / rel_path).resolve()
-                ref_root = (proj_dir / "references").resolve()
-                if cand.is_file() and ref_root in cand.parents:
-                    cand.unlink(missing_ok=True)
+            cand = (proj_dir / rel_path).resolve() if rel_path else None
+            ref_root = (proj_dir / "references").resolve()
+            if cand and cand.is_file() and ref_root in cand.parents:
+                cand.unlink(missing_ok=True)
         elif sub_act == "to_anchor":
             src_file = (proj_dir / rel_path).resolve() if rel_path else None
             if not src_file or not src_file.is_file():
@@ -653,7 +659,7 @@ from .stage1_anchors import _manifest_used_seeds, reconcile_existing_anchor_queu
 
 
 def prepare_targeted_anchor_queue_items(
-    srv, slug: str, anchor_args: list[str], is_worker_running: bool | None = None
+    srv, slug: str, anchor_args: list[str], is_worker_running: bool | None = None, *, auto_activate: bool = False
 ) -> list[dict]:
     """Queues Stage 1 anchor and character look reference image generation, one queue entry per image to be generated."""
     from .stage1_anchors import match_anchor_id
@@ -785,6 +791,7 @@ def prepare_targeted_anchor_queue_items(
                         "status": "queued", "reason": reason, "needs_render": True,
                         "task_hash": f"anchor:{stem}:{seed_val}", "model_type": rspec.get("model_type", "flux2_klein_9b_kv"),
                         "backend": resolve_task_backend(ctx, sc=sp, rspec=rspec, stage="anchor"), "resolution": res_val,
+                        **({"auto_activate": True} if auto_activate else {}),
                     })
 
         # Drop stale/completed/already-rendered anchor rows for targeted anchor IDs; defer unstarted scenes if idle
@@ -801,8 +808,10 @@ def prepare_targeted_anchor_queue_items(
                     if it.get("status") not in ("queued", "rendering"):
                         continue
                     if not has_explicit_seed and it.get("status") == "queued" and "FORCED" not in rsn_u:
-                        try: s_val = int(it["seed"]) if it.get("seed") is not None else None
-                        except (TypeError, ValueError): s_val = None
+                        try:
+                            s_val = int(it["seed"]) if it.get("seed") is not None else None
+                        except (TypeError, ValueError):
+                            s_val = None
                         if s_val is not None and (it_aid, s_val) in used_seeds:
                             continue
             elif not is_worker_running and it.get("status") in ("queued", "rendering"):

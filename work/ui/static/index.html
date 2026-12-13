@@ -34,6 +34,7 @@
     <div class="project-controls">
       <select id="projectSelect" title="Select Project"></select>
       <button class="btn" id="btnRefreshProject" title="Reload project assets and thumbnails from disk">🔄 Refresh</button>
+      <button type="button" class="btn" id="btnRestartUiServer" title="Restart ONLY the UI Web Server (:7860) — active renders &amp; GPU daemon keep running">↻ Restart UI</button>
       <button class="btn" id="btnNewProject">+ New Project</button>
       <button class="btn btn-primary" id="btnSaveProject">💾 Save Changes</button>
       <button class="btn" id="btnDiscardChanges" style="display: none; color: #ef4444; border-color: rgba(239, 68, 68, 0.4); background: rgba(239, 68, 68, 0.08);" title="Discard all unsaved changes since last save">✕ Discard</button>
@@ -769,34 +770,21 @@
       </div>
       <div class="form-group" style="margin-bottom: 16px;">
         <label>Marker Color</label>
-        <div style="display: flex; gap: 8px;" id="markerColorPalette">
-          <button type="button" class="color-swatch active" data-color="#f59e0b" style="width: 24px; height: 24px; border-radius: 50%; background: #f59e0b; border: 2px solid #fff; cursor: pointer;"></button>
-          <button type="button" class="color-swatch" data-color="#38bdf8" style="width: 24px; height: 24px; border-radius: 50%; background: #38bdf8; border: 2px solid transparent; cursor: pointer;"></button>
-          <button type="button" class="color-swatch" data-color="#ec4899" style="width: 24px; height: 24px; border-radius: 50%; background: #ec4899; border: 2px solid transparent; cursor: pointer;"></button>
-          <button type="button" class="color-swatch" data-color="#10b981" style="width: 24px; height: 24px; border-radius: 50%; background: #10b981; border: 2px solid transparent; cursor: pointer;"></button>
-          <button type="button" class="color-swatch" data-color="#a855f7" style="width: 24px; height: 24px; border-radius: 50%; background: #a855f7; border: 2px solid transparent; cursor: pointer;"></button>
-        </div>
+        <div style="display: flex; gap: 8px;" id="markerColorPalette"><button type="button" class="color-swatch active" data-color="#f59e0b" style="width: 24px; height: 24px; border-radius: 50%; background: #f59e0b; border: 2px solid #fff; cursor: pointer;"></button><button type="button" class="color-swatch" data-color="#38bdf8" style="width: 24px; height: 24px; border-radius: 50%; background: #38bdf8; border: 2px solid transparent; cursor: pointer;"></button><button type="button" class="color-swatch" data-color="#ec4899" style="width: 24px; height: 24px; border-radius: 50%; background: #ec4899; border: 2px solid transparent; cursor: pointer;"></button><button type="button" class="color-swatch" data-color="#10b981" style="width: 24px; height: 24px; border-radius: 50%; background: #10b981; border: 2px solid transparent; cursor: pointer;"></button><button type="button" class="color-swatch" data-color="#a855f7" style="width: 24px; height: 24px; border-radius: 50%; background: #a855f7; border: 2px solid transparent; cursor: pointer;"></button></div>
       </div>
       <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 20px; border-top: 1px solid #334155; padding-top: 14px;">
         <button class="btn btn-accent" id="btnDeleteMarker" style="background: #ef4444; border-color: #ef4444;">🗑 Delete</button>
-        <div style="display: flex; gap: 8px;">
-          <button class="btn" id="btnJumpToMarker">⏱ Go to Time</button>
-          <button class="btn btn-primary" id="btnSaveMarker">Save Marker</button>
-        </div>
+        <div style="display: flex; gap: 8px;"><button class="btn" id="btnJumpToMarker">⏱ Go to Time</button><button class="btn btn-primary" id="btnSaveMarker">Save Marker</button></div>
       </div>
     </div>
   </div>
-
   <!-- Toast Notification -->
   <div class="toast" id="toastMessage"></div>
-
   <!-- Checkpoints & Rollback Vault Modal -->
   <div id="checkpointsModal" style="display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.7); z-index: 9999; align-items: center; justify-content: center; backdrop-filter: blur(3px);">
     <div style="background: #1e293b; border: 1px solid #475569; border-radius: 8px; width: 640px; max-width: 90vw; max-height: 85vh; display: flex; flex-direction: column; padding: 20px; box-shadow: 0 15px 40px rgba(0,0,0,0.8);">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; border-bottom: 1px solid #334155; padding-bottom: 10px;">
-        <div style="display: flex; align-items: center; gap: 10px;">
-          <h4 style="margin: 0; color: #a78bfa; font-size: 16px; font-weight: 700;">🏛️ Project Checkpoints & Rollback Vault</h4>
-        </div>
+        <h4 style="margin: 0; color: #a78bfa; font-size: 16px; font-weight: 700;">🏛️ Project Checkpoints & Rollback Vault</h4>
         <button id="btnCloseCheckpointsModal" style="background: transparent; border: none; color: #94a3b8; font-size: 22px; cursor: pointer; line-height: 1;">&times;</button>
       </div>
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; font-size: 11px; color: var(--text-muted);">
@@ -804,9 +792,7 @@
         <button type="button" class="btn btn-sm btn-primary" id="btnCreateCheckpoint" style="padding: 4px 12px; font-size: 11px;">+ Create Checkpoint</button>
       </div>
       <div id="checkpointsList" style="flex: 1; overflow-y: auto; max-height: 50vh; padding-right: 4px;"></div>
-      <div style="margin-top: 14px; border-top: 1px solid #334155; padding-top: 10px; text-align: right;">
-        <button type="button" class="btn" onclick="document.getElementById('checkpointsModal').style.display='none'">Close</button>
-      </div>
+      <div style="margin-top: 14px; border-top: 1px solid #334155; padding-top: 10px; text-align: right;"><button type="button" class="btn" onclick="document.getElementById('checkpointsModal').style.display='none'">Close</button></div>
     </div>
   </div>
 
@@ -825,20 +811,22 @@
   <script src="js/anchor_source_refs.js?v=4"></script>
   <script src="js/anchor_take_lightbox.js?v=2"></script>
   <script src="js/anchor_and_char_takes.js?v=10"></script>
-  <script src="js/queue_engines.js?v=7"></script>
-  <script src="js/queue_and_console.js?v=52"></script>
+  <script src="js/queue_engines.js?v=11"></script>
+  <script src="js/queue_and_console.js?v=55"></script>
   <script src="js/master_and_export.js?v=49"></script>
   <script src="js/scenes_tab.js?v=54"></script>
   <script src="js/fal_settings.js?v=2"></script>
+  <script src="js/remote_wgp_settings.js?v=5"></script>
   <script src="js/duet_repair.js?v=4"></script>
   <script src="js/video_roi_overlay.js?v=1"></script>
   <script src="js/clip_import.js?v=1"></script>
   <script src="js/scene_duplicate.js?v=2"></script>
-  <script src="js/seamless_chain.js?v=8"></script>
-  <script src="js/seamless_chain_live.js?v=1"></script>
+  <script src="js/seamless_chain.js?v=11"></script>
+  <script src="js/seamless_chain_live.js?v=3"></script>
   <script src="js/inspector_tabs.js?v=3"></script>
   <script src="js/critique_ui.js?v=8"></script>
   <script src="js/agent_wake_ui.js?v=1"></script>
+  <script src="js/system_ctl.js?v=1"></script>
   <script src="js/split_resizer.js?v=1"></script>
   <script src="js/help_content_workflow.js?v=2"></script>
   <script src="js/help_content_subwindows.js?v=2"></script>

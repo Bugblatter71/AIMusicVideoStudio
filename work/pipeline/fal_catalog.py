@@ -13,7 +13,7 @@ from typing import Any
 
 from .media_utils import WORKSPACE_ROOT, find_local_config
 
-_VALID_BACKENDS = ("local", "fal", "minimax")
+_VALID_BACKENDS = ("local", "remote_wgp", "fal", "minimax")
 
 FAL_ANCHOR_PROFILES: dict[str, dict[str, Any]] = {
     "fal_flux2_klein_9b": {
@@ -513,6 +513,8 @@ def _norm_backend(val: Any) -> str:
         return "fal"
     if b in ("minimax", "minimax_api", "hailuo", "platform.minimax.io"):
         return "minimax"
+    if b in ("remote_wgp", "remote", "remote_gpu"):
+        return "remote_wgp"
     if b in ("local", "wgp", "wan2gp"):
         return "local"
     return ""
