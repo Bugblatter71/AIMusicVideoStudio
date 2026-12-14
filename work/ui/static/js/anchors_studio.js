@@ -242,7 +242,11 @@
     container.innerHTML = "";
 
     const rawAnchors = window.state?.projectData?.anchors || [];
-    const entries = window.getMergedAnchorsList?.() || [];
+    const entries = (window.getMergedAnchorsList?.() || []).slice().sort((a, b) => {
+      const na = (a.resolvedName || a.aid || "").toLowerCase();
+      const nb = (b.resolvedName || b.aid || "").toLowerCase();
+      return na < nb ? -1 : na > nb ? 1 : 0;
+    });
     const charTags = getCharacterQuickTags();
     const esc = window.escapeHtml || ((s) => String(s || ""));
     const encSlug = encodeURIComponent(window.state?.currentSlug || "");
