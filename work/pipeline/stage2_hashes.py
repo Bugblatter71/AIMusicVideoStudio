@@ -257,8 +257,9 @@ def compute_project_task_hashes(
                 mm_rt = resolve_minimax_route(vrspec, sc=sc, resolution=res_str)
                 base_payload["backend"] = "minimax"
                 base_payload["minimax_model"] = mm_rt["minimax_model"]
+            from .video_guides import supports_end_anchor_for_task, video_guide_hash_payload
             is_ref2va = is_ref2va_spec(vrspec)
-            supports_end = bool(vrspec.get("supports_end_anchor", not is_ref2va))
+            supports_end = supports_end_anchor_for_task(vrspec, sc=sc, is_ref2va=is_ref2va)
             if supports_end and sc.get("anchor_end"):
                 _, a_end_p = ctx.resolve_anchor_path(sc.get("anchor_end"))
                 if a_end_p.exists():
@@ -268,6 +269,9 @@ def compute_project_task_hashes(
                     base_payload["anchor_end"] = a_end_p.name
                     base_payload["a_end_hash"] = f"{_file_sha256(a_end_p)}"
             _attach_video_ref_hash_fields(base_payload, ctx, sc, vrspec, raw_prompt, expanded_prompt, anchor_path, pass_num=None)
+            vg_h = video_guide_hash_payload(ctx.project_dir, vrspec, sc=sc)
+            if vg_h:
+                base_payload["video_guide"] = vg_h
             from .seamless_chain import compute_scene_chain_hash_extras
             chain_extra = compute_scene_chain_hash_extras(ctx, sc, vrspec)
             if chain_extra:

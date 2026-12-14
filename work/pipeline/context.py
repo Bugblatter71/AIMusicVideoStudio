@@ -698,11 +698,12 @@ class ProjectContext:
             neg_prompt = rspec.get("negative_prompt", vshared.get("negative_prompt", ""))
         from .fal_catalog import is_ref2va_spec
         from .ltx_refs import apply_ltx2_ref_mode, is_ltx2_ref_spec
+        from .video_guides import apply_video_guide_to_task, supports_end_anchor_for_task
         mtype = rspec.get("model_type", "minimax_h3_fl2va_pruned_pdd")
         is_ref2va = is_ref2va_spec(rspec)
         ltx_ref = is_ltx2_ref_spec(rspec)
         supports_refs = False if ltx_ref else bool(rspec.get("supports_image_refs", is_ref2va))
-        supports_end = bool(rspec.get("supports_end_anchor", not is_ref2va)) and not (video_guide and video_mask)
+        supports_end = supports_end_anchor_for_task(rspec, sc=sc, ch=ch, is_ref2va=is_ref2va) and not (video_guide and video_mask)
         has_end = bool(supports_end and image_end and Path(image_end).exists())
         raw_apt = rspec.get("audio_prompt_type", vshared.get("audio_prompt_type", ""))
         if is_ref2va and raw_apt == "A":
@@ -787,6 +788,7 @@ class ProjectContext:
             task["video_mask"] = str(video_mask)
             task["denoising_strength"] = rspec.get("denoising_strength", vshared.get("denoising_strength", 1.0))
             task["masking_strength"] = rspec.get("masking_strength", vshared.get("masking_strength", 1.0))
+        apply_video_guide_to_task(task, self.project_dir, rspec, sc=sc, ch=ch)
         if ltx_ref:
             apply_ltx2_ref_mode(self, task, rspec=rspec, sc=sc, raw_prompt=prompt, image_start=image_start, image_refs=image_refs, has_end=has_end, video_guide=video_guide, video_mask=video_mask, ch=ch)
         if video_source is not None and Path(video_source).exists():

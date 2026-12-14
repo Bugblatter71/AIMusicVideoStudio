@@ -41,6 +41,11 @@ CAMERA_MOTION_REGEX = re.compile(
     r"\b(pan|pans|panning|zoom|zooms|zooming|track|tracks|tracking|crane|glide|gliding|sweep|sweeping)\b",
     re.IGNORECASE,
 )
+_NEGATED_CAMERA_MOTION_REGEX = re.compile(
+    r"\b(?:no|zero|never|not|without|avoid(?:ing)?)\b[^,.;:!?\n]{0,60}\b"
+    r"(?:pan|pans|panning|zoom|zooms|zooming|track|tracks|tracking|crane|glide|gliding|sweep|sweeping)\b",
+    re.IGNORECASE,
+)
 
 
 def synthesize_default_characters(raw_project: dict, project_dir: Path) -> dict:
@@ -529,7 +534,7 @@ def compile_character_prompt(
         subj_defs.append(f"<Subject {ex_idx}> is the additional scene, prop, or styling reference shown in {ex_pics}, preserving distinctive visual details and appearance.")
         retention_lines.append(f"<Subject {ex_idx}> (referenced in [Shot 1]): scene_reference - key environment, styling, and subject details follow {ex_pics}; composition and shot flow integrate smoothly from <Picture 1>.")
 
-    has_camera_motion = bool(CAMERA_MOTION_REGEX.search(desc_text)) or len(matched) > 2
+    has_camera_motion = bool(CAMERA_MOTION_REGEX.search(_NEGATED_CAMERA_MOTION_REGEX.sub("", desc_text))) or len(matched) > 2
     if has_camera_motion:
         pic1_retention = (
             "<Picture 1> (anchors [Shot 1] at 0.00s): environment_and_style_reference - "

@@ -2690,6 +2690,38 @@ console.log("STEM_DROPDOWN_DISK_VERIFIED_OK");
         self.assertEqual(res.returncode, 0, f"Node VM failed:\nSTDOUT:{res.stdout}\nSTDERR:{res.stderr}")
         self.assertIn("ANCHOR_DONE_DEDUP_OK", res.stdout)
 
+    def test_19_negated_camera_motion_keeps_fully_preserved_retention(self):
+        """Negated motion phrases like '(no zoom-out or pullback!)' must keep Ref2VA <Picture 1> fully_preserved, while real camera motion keeps dynamic."""
+        from pipeline.characters import compile_character_prompt
+
+        tag_lookup = {
+            "@maria_double": {
+                "entity_id": "maria",
+                "look_id": "double",
+                "kind": "character",
+                "name": "Maria",
+                "description": "burnished gold gown",
+                "physical_traits": "young blonde woman",
+                "text_expansion": "young blonde woman (burnished gold gown)",
+                "image_refs": ["ref_a.jpg"],
+            }
+        }
+        static_prompt = (
+            "integrated_multimodal_description: [Shot 1] Continue directly from <Picture 1> holding ONE steady "
+            "centered waist-up medium framing (no zoom-out or pullback and strictly NO zooming in or out!) as "
+            "@maria_double sings steadily into the lens."
+        )
+        compiled_static, _ = compile_character_prompt(static_prompt, tag_lookup, supports_refs=True)
+        self.assertIn("fully_preserved - composition, background, camera framing, and wardrobe", compiled_static)
+        self.assertNotIn("while camera moves dynamically", compiled_static)
+
+        moving_prompt = (
+            "integrated_multimodal_description: [Shot 1] Continue directly from <Picture 1> with no cuts, "
+            "slowly panning across the atrium toward @maria_double."
+        )
+        compiled_moving, _ = compile_character_prompt(moving_prompt, tag_lookup, supports_refs=True)
+        self.assertIn("while camera moves dynamically", compiled_moving)
+
 
 if __name__ == "__main__":
     unittest.main()

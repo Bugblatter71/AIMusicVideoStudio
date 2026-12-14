@@ -1,9 +1,9 @@
 {
  "scene_id": "S01",
  "take_id": "take_d5b09f736b5e",
- "take_key": "take_d5b09f736b5e:2393594:1796928965",
+ "take_key": "take_d5b09f736b5e:2393594:1797127716",
  "clip": "S01_male_solo_960x544__d5b09f736b5e.mp4",
- "created_at": 1796928966.294,
+ "created_at": 1797127716.872,
  "tier0": {
   "metrics": {
    "frames": 124,
@@ -19,7 +19,7 @@
    "chroma_mean": 134.52,
    "chroma_max": 138.59,
    "grain": 1.743,
-   "analysis_s": 0.3
+   "analysis_s": 0.2
   },
   "issues": []
  },
@@ -29,14 +29,14 @@
  "take_number": 3,
  "version": 1,
  "latest_take_id": "take_d5b09f736b5e",
- "latest_take_key": "take_d5b09f736b5e:2393594:1796928965",
+ "latest_take_key": "take_d5b09f736b5e:2393594:1797127716",
  "by_take": {
   "take_d5b09f736b5e": {
    "scene_id": "S01",
    "take_id": "take_d5b09f736b5e",
-   "take_key": "take_d5b09f736b5e:2393594:1796928965",
+   "take_key": "take_d5b09f736b5e:2393594:1797127716",
    "clip": "S01_male_solo_960x544__d5b09f736b5e.mp4",
-   "created_at": 1796928966.294,
+   "created_at": 1797127716.872,
    "tier0": {
     "metrics": {
      "frames": 124,
@@ -52,7 +52,7 @@
      "chroma_mean": 134.52,
      "chroma_max": 138.59,
      "grain": 1.743,
-     "analysis_s": 0.3
+     "analysis_s": 0.2
     },
     "issues": []
    },

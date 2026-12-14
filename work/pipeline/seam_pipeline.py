@@ -182,6 +182,7 @@ def _resolve_chunk_prompt_and_refs(
         resolve_ltx2_hash_refs,
         resolve_msr_remove_bg_flag,
     )
+    from .video_guides import supports_end_anchor_for_task
 
     p_style = vrspec.get("prompt_style", "h3")
     variables = getattr(ctx, "variables", None) or {}
@@ -189,7 +190,7 @@ def _resolve_chunk_prompt_and_refs(
     is_ref2va = is_ref2va_spec(vrspec)
     ltx_ref = is_ltx2_ref_spec(vrspec)
     supports_refs = False if ltx_ref else bool(vrspec.get("supports_image_refs", is_ref2va))
-    supports_end = bool(vrspec.get("supports_end_anchor", not is_ref2va))
+    supports_end = supports_end_anchor_for_task(vrspec, sc=sc, ch=ch, is_ref2va=is_ref2va)
     has_end = bool(supports_end and ch_end and Path(ch_end).exists())
 
     proj_dir = getattr(ctx, "project_dir", Path("."))
@@ -339,6 +340,10 @@ def compute_chunk_render_hash(
         "config": eff_config,
         "backend": eff_backend,
     }
+    from .video_guides import video_guide_hash_payload
+    vg_h = video_guide_hash_payload(getattr(ctx, "project_dir", Path(".")), vrspec, sc=sc, ch=ch)
+    if vg_h:
+        payload["video_guide"] = vg_h
     if eff_backend in ("fal", "minimax"):
         custom_app = read_local_config(getattr(ctx, "project_dir", None)).get("custom_fal_app", "")
         if eff_backend == "fal":

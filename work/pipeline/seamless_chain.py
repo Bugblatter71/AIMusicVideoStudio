@@ -184,20 +184,19 @@ def compute_scene_chain_hash_extras(ctx: Any, sc: dict, vrspec: dict | None = No
         extra["upstream_sig"] = f"{_file_sha256(up_clip)}{sfx}" if up_clip and up_clip.is_file() else f"missing:{stem}{sfx}"
 
     if chunks:
+        from .video_guides import video_guide_hash_payload
         extra["chunks"] = [
             {
                 "id": str(c.get("id") or f"c{i:02d}"),
-                "s": round(float(c.get("start_offset", 0.0)), 3),
-                "e": round(float(c.get("end_offset", 0.0)), 3),
-                "p": str(c.get("prompt") or ""),
-                "seed": c.get("seed"),
+                "s": round(float(c.get("start_offset", 0.0)), 3), "e": round(float(c.get("end_offset", 0.0)), 3),
+                "p": str(c.get("prompt") or ""), "seed": c.get("seed"),
                 **({"a": str(c["anchor"])} if str(c.get("anchor") or "").strip() else {}),
                 **({"ae": str(c["anchor_end"])} if str(c.get("anchor_end") or "").strip() else {}),
                 **({"st": str(c["stem"])} if str(c.get("stem") or "").strip() else {}),
                 **({"ir": c["image_refs"]} if c.get("image_refs") else {}),
+                **({"vg": vg} if (vg := video_guide_hash_payload(ctx.project_dir, spec, sc=sc, ch=c)) else {}),
             }
-            for i, c in enumerate(chunks, 1)
-            if isinstance(c, dict)
+            for i, c in enumerate(chunks, 1) if isinstance(c, dict)
         ]
     return extra
 
